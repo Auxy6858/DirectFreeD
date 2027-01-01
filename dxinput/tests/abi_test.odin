@@ -1103,3 +1103,115 @@ test_xinput_hotplug_unplug_and_slot_stability :: proc(t: ^testing.T) {
     testing.expect_value(t, di.XInputGetState(0, &st), di.ERROR_DEVICE_NOT_CONNECTED)
 }
 
+@(test)
+test_set_data_format_failure_preserves_prior_format :: proc(t: ^testing.T) {
+    iid := di.IID_IDirectInput8A
+    raw: di.LPVOID
+    testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid, &raw, nil), di.DI_OK)
+    di8 := cast(^di.IDirectInput8A)raw
+
+    guid_ds4 := di.GUID_DualShock4
+    pad: ^di.IDirectInputDevice8A
+    testing.expect_value(t, di8.lpVtbl.CreateDevice(di8, &guid_ds4, &pad, nil), di.DI_OK)
+
+    Custom_Pad :: struct #packed {
+        btn_cross: u8,
+        lx:        i32,
+    }
+    g_btn := di.GUID_Button
+    g_x   := di.GUID_XAxis
+    odf := [2]di.DIOBJECTDATAFORMAT{
+        {pguid = &g_btn, dwOfs = 0, dwType = di.DIDFT_PSHBUTTON | di.DIDFT_MAKEINSTANCE(1)}, // Cross
+        {pguid = &g_x,   dwOfs = 1, dwType = di.DIDFT_ABSAXIS   | di.DIDFT_MAKEINSTANCE(0)},
+    }
+    valid_df := di.DIDATAFORMAT{
+        dwSize     = size_of(di.DIDATAFORMAT),
+        dwObjSize  = size_of(di.DIOBJECTDATAFORMAT),
+        dwFlags    = di.DIDF_ABSAXIS,
+        dwDataSize = size_of(Custom_Pad),
+        dwNumObjs  = len(odf),
+        rgodf      = &odf[0],
+    }
+    testing.expect_value(t, pad.lpVtbl.SetDataFormat(pad, &valid_df), di.DI_OK)
+
+    // Invalid out-of-bounds offset must fail without destroying valid_df.
+    bad_odf := [2]di.DIOBJECTDATAFORMAT{
+        {pguid = &g_btn, dwOfs = 0, dwType = di.DIDFT_PSHBUTTON | di.DIDFT_MAKEINSTANCE(0)},
+        {pguid = &g_x,   dwOfs = 4, dwType = di.DIDFT_ABSAXIS   | di.DIDFT_MAKEINSTANCE(0)}, // 4+4 > 5
+    }
+    bad_df := di.DIDATAFORMAT{
+        dwSize     = size_of(di.DIDATAFORMAT),
+        dwObjSize  = size_of(di.DIOBJECTDATAFORMAT),
+        dwFlags    = di.DIDF_ABSAXIS,
+        dwDataSize = size_of(Custom_Pad),
+        dwNumObjs  = len(bad_odf),
+        rgodf      = &bad_odf[0],
+    }
+    testing.expect_value(t, pad.lpVtbl.SetDataFormat(pad, &bad_df), di.DIERR_INVALIDPARAM)
+
+    // Non-zero dwNumObjs with nil rgodf must also fail without clearing prior format.
+    nil_odf_df := di.DIDATAFORMAT{
+        dwSize     = size_of(di.DIDATAFORMAT),
+        dwObjSize  = size_of(di.DIOBJECTDATAFORMAT),
+        dwFlags    = di.DIDF_ABSAXIS,
+        dwDataSize = size_of(Custom_Pad),
+        dwNumObjs  = 1,
+        rgodf      = nil,
+    }
+    testing.expect_value(t, pad.lpVtbl.SetDataFormat(pad, &nil_odf_df), di.DIERR_INVALIDPARAM)
+
+    // Original custom format must still be intact and usable.
+    testing.expect_value(t, pad.lpVtbl.Acquire(pad), di.DI_OK)
+    rep: [64]u8
+    rep[0] = b.DS4_REPORT_ID_USB_INPUT
+    rep[1] = 255 // LX max
+    rep[2] = 128
+    rep[3] = 128
+    rep[4] = 128
+    rep[5] = 0x20 | 8 // Cross + neutral hat
+    testing.expect(t, di.inject_dualshock_report(pad, rep[:]))
+
+    cp: Custom_Pad
+    testing.expect_value(t, pad.lpVtbl.GetDeviceState(pad, size_of(cp), &cp), di.DI_OK)
+    testing.expect_value(t, cp.btn_cross, u8(0x80))
+    testing.expect_value(t, cp.lx, i32(65535))
+
+    testing.expect_value(t, pad.lpVtbl.Release(pad), di.DWORD(0))
+    testing.expect_value(t, di8.lpVtbl.Release(di8), di.DWORD(0))
+    testing.expect_value(t, di.DllCanUnloadNow(), di.S_OK)
+}
+
+when ODIN_OS == .Linux {
+    @(test)
+    test_linux_evdev_cap_classification :: proc(t: ^testing.T) {
+        testing.expect_value(t, size_of(b.Hidraw_Devinfo), 8)
+
+        set_bit :: proc(bits: []u8, bit: u32) {
+            bits[bit / 8] |= u8(1) << (bit % 8)
+        }
+
+        ev_bits:  [4]u8
+        key_bits: [96]u8
+        rel_bits: [4]u8
+        testing.expect_value(t, b.classify_evdev_caps(ev_bits[:], key_bits[:], rel_bits[:]), b.Device_Kind.Unknown)
+
+        // Keyboard capabilities: EV_KEY + KEY_ESC (1) + KEY_A (30) + KEY_SPACE (57)
+        set_bit(ev_bits[:],  u32(b.EV_KEY))
+        set_bit(key_bits[:], 1)
+        set_bit(key_bits[:], 30)
+        set_bit(key_bits[:], 57)
+        testing.expect_value(t, b.classify_evdev_caps(ev_bits[:], key_bits[:], rel_bits[:]), b.Device_Kind.Keyboard)
+
+        // Mouse capabilities: EV_REL + REL_X (0) + REL_Y (1) + BTN_LEFT (0x110)
+        ev_bits  = {}
+        key_bits = {}
+        rel_bits = {}
+        set_bit(ev_bits[:],  u32(b.EV_REL))
+        set_bit(rel_bits[:], u32(b.REL_X))
+        set_bit(rel_bits[:], u32(b.REL_Y))
+        set_bit(key_bits[:], u32(b.BTN_LEFT))
+        testing.expect_value(t, b.classify_evdev_caps(ev_bits[:], key_bits[:], rel_bits[:]), b.Device_Kind.Mouse)
+    }
+}
+
+

@@ -55,22 +55,24 @@ destroy_compiled_data_format :: proc(fmt: ^Compiled_Data_Format) {
 }
 
 compile_data_format :: proc(kind: b.Device_Kind, df: ^DIDATAFORMAT, out: ^Compiled_Data_Format) -> HRESULT {
+    if out == nil {
+        return E_POINTER
+    }
     if df == nil || df.dwSize != size_of(DIDATAFORMAT) {
         return DIERR_INVALIDPARAM
     }
-    if df.dwObjSize != size_of(DIOBJECTDATAFORMAT) && df.dwNumObjs > 0 {
+    if df.dwNumObjs > 0 && (df.dwObjSize != size_of(DIOBJECTDATAFORMAT) || df.rgodf == nil) {
         return DIERR_INVALIDPARAM
     }
 
-    clear(&out.entries)
-    out.data_size = df.dwDataSize
-
     if df.rgodf == nil || df.dwNumObjs == 0 {
+        clear(&out.entries)
+        out.data_size = df.dwDataSize
         out.is_custom = false
         return DI_OK
     }
 
-    out.is_custom = true
+    tmp_entries := make([dynamic]Data_Format_Entry, 0, int(df.dwNumObjs), context.temp_allocator)
     next_axis   := u16(0)
     next_slider := u16(0)
     next_pov    := u16(0)
@@ -169,12 +171,17 @@ compile_data_format :: proc(kind: b.Device_Kind, df: ^DIDATAFORMAT, out: ^Compil
         }
 
         elem_sz := u32(1) if entry.is_button_or_key else u32(4)
-        if u64(entry.offset) + u64(elem_sz) > u64(out.data_size) {
+        if u64(entry.offset) + u64(elem_sz) > u64(df.dwDataSize) {
             return DIERR_INVALIDPARAM
         }
-        append(&out.entries, entry)
+        append(&tmp_entries, entry)
     }
 
+    // Commit only after full validation succeeds.
+    clear(&out.entries)
+    append(&out.entries, ..tmp_entries[:])
+    out.data_size = df.dwDataSize
+    out.is_custom = true
     return DI_OK
 }
 

@@ -29,6 +29,51 @@ BTN_MIDDLE :: u16(0x112)
 // EVIOCGNAME(len) = _IOC(_IOC_READ, 'E', 0x06, len)
 EVIOCGNAME_256 :: u32((2 << 30) | (256 << 16) | ('E' << 8) | 0x06)
 
+// EVIOCGBIT(ev, len) = _IOC(_IOC_READ, 'E', 0x20 + ev, len)
+EVIOCGBIT_EV  :: u32((2 << 30) | (4 << 16) | ('E' << 8) | 0x20)
+EVIOCGBIT_KEY :: u32((2 << 30) | (96 << 16) | ('E' << 8) | 0x21)
+EVIOCGBIT_REL :: u32((2 << 30) | (4 << 16) | ('E' << 8) | 0x22)
+
+// Linux hidraw ioctls & struct matching <linux/hidraw.h>
+BUS_BLUETOOTH :: u32(0x05)
+
+Hidraw_Devinfo :: struct {
+    bustype: u32,
+    vendor:  i16,
+    product: i16,
+}
+
+HIDIOCGRAWINFO     :: u32((2 << 30) | (size_of(Hidraw_Devinfo) << 16) | ('H' << 8) | 0x03)
+HIDIOCGRAWNAME_256 :: u32((2 << 30) | (256 << 16) | ('H' << 8) | 0x04)
+HIDIOCGFEATURE_41  :: u32((3 << 30) | (41 << 16) | ('H' << 8) | 0x07)
+
+@(private)
+evdev_bit_set :: #force_inline proc "contextless" (bits: []u8, bit: u32) -> bool {
+    byte_idx := int(bit / 8)
+    if byte_idx >= len(bits) {
+        return false
+    }
+    return (bits[byte_idx] & (u8(1) << (bit % 8))) != 0
+}
+
+classify_evdev_caps :: proc "contextless" (ev_bits, key_bits, rel_bits: []u8) -> Device_Kind {
+    has_rel_axes := evdev_bit_set(ev_bits, u32(EV_REL)) &&
+                    evdev_bit_set(rel_bits, u32(REL_X)) &&
+                    evdev_bit_set(rel_bits, u32(REL_Y)) &&
+                    evdev_bit_set(key_bits, u32(BTN_LEFT))
+    if has_rel_axes {
+        return .Mouse
+    }
+    has_kbd_keys := evdev_bit_set(ev_bits, u32(EV_KEY)) &&
+                    evdev_bit_set(key_bits, 1) &&  // KEY_ESC
+                    evdev_bit_set(key_bits, 30) && // KEY_A
+                    evdev_bit_set(key_bits, 57)    // KEY_SPACE
+    if has_kbd_keys {
+        return .Keyboard
+    }
+    return .Unknown
+}
+
 // Minimal Linux KEY_* -> DirectInput DIK_* scancode mapping.
 linux_key_to_dik :: proc "contextless" (code: u16) -> u8 {
     switch code {
@@ -75,6 +120,38 @@ open_evdev_device :: proc(path: string, kind: Device_Kind) -> (dev: Linux_Evdev_
     }, true
 }
 
+open_hidraw_device :: proc(path: string, model: Controller_Model) -> (dev: Linux_Evdev_Device, ok: bool) {
+    cpath := strings.clone_to_cstring(path, context.temp_allocator)
+    fd, err := linux.open(cpath, {.RDWR, .NONBLOCK})
+    if err != .NONE {
+        fd, err = linux.open(cpath, {.NONBLOCK})
+        if err != .NONE {
+            return {}, false
+        }
+    }
+
+    info: Hidraw_Devinfo
+    if linux.ioctl(fd, HIDIOCGRAWINFO, uintptr(&info)) >= 0 {
+        if model == .DualShock4 && info.bustype == BUS_BLUETOOTH {
+            // Requesting BT calibration feature report 0x05 switches DS4 into full 0x11 reports.
+            bt_cal: [41]u8
+            bt_cal[0] = DS4_REPORT_ID_BT_CALIB
+            _ = linux.ioctl(fd, HIDIOCGFEATURE_41, uintptr(&bt_cal[0]))
+        }
+    }
+
+    name_buf: [256]u8
+    ioctl_res := linux.ioctl(fd, HIDIOCGRAWNAME_256, uintptr(&name_buf[0]))
+    name := strings.clone(string(cstring(&name_buf[0]))) if ioctl_res >= 0 else strings.clone(path)
+
+    return Linux_Evdev_Device{
+        fd   = fd,
+        kind = .Gamepad,
+        path = strings.clone(path),
+        name = name,
+    }, true
+}
+
 close_evdev_device :: proc(dev: ^Linux_Evdev_Device) {
     if dev.fd >= 0 {
         linux.close(dev.fd)
@@ -105,6 +182,32 @@ enumerate_evdev_paths :: proc(allocator := context.allocator) -> []string {
         }
     }
     return out[:]
+}
+
+discover_evdev_path :: proc(kind: Device_Kind, allocator := context.temp_allocator) -> (path: string, ok: bool) {
+    if kind != .Keyboard && kind != .Mouse {
+        return "", false
+    }
+    paths := enumerate_evdev_paths(context.temp_allocator)
+    for p in paths {
+        cpath := strings.clone_to_cstring(p, context.temp_allocator)
+        fd, err := linux.open(cpath, {.NONBLOCK})
+        if err != .NONE {
+            continue
+        }
+        ev_bits:  [4]u8
+        key_bits: [96]u8
+        rel_bits: [4]u8
+        _ = linux.ioctl(fd, EVIOCGBIT_EV,  uintptr(&ev_bits[0]))
+        _ = linux.ioctl(fd, EVIOCGBIT_KEY, uintptr(&key_bits[0]))
+        _ = linux.ioctl(fd, EVIOCGBIT_REL, uintptr(&rel_bits[0]))
+        linux.close(fd)
+
+        if classify_evdev_caps(ev_bits[:], key_bits[:], rel_bits[:]) == kind {
+            return strings.clone(p, allocator), true
+        }
+    }
+    return "", false
 }
 
 poll_keyboard :: proc(dev: ^Linux_Evdev_Device, state: ^Raw_Keyboard_State, events: ^[dynamic]Raw_Event) {
@@ -197,7 +300,60 @@ Linux_Handle :: struct {
 }
 
 platform_enumerate_gamepads :: proc(allocator := context.allocator) -> []Platform_Device_Desc {
-    return nil
+    dir_fd, err := os.open("/dev")
+    if err != nil {
+        return nil
+    }
+    defer os.close(dir_fd)
+
+    entries, read_err := os.read_dir(dir_fd, -1, context.temp_allocator)
+    if read_err != nil {
+        return nil
+    }
+
+    out := make([dynamic]Platform_Device_Desc, 0, 4, allocator)
+    for e in entries {
+        if !strings.has_prefix(e.name, "hidraw") {
+            continue
+        }
+        path := strings.concatenate({"/dev/", e.name}, context.temp_allocator)
+        cpath := strings.clone_to_cstring(path, context.temp_allocator)
+        fd, open_err := linux.open(cpath, {.NONBLOCK})
+        if open_err != .NONE {
+            continue
+        }
+        info: Hidraw_Devinfo
+        info_rc := linux.ioctl(fd, HIDIOCGRAWINFO, uintptr(&info))
+        name_buf: [256]u8
+        name_rc := linux.ioctl(fd, HIDIOCGRAWNAME_256, uintptr(&name_buf[0]))
+        linux.close(fd)
+
+        if info_rc < 0 {
+            continue
+        }
+        vid := u16(info.vendor)
+        pid := u16(info.product)
+        model, ok := is_dualshock_device(vid, pid)
+        if !ok {
+            continue
+        }
+
+        default_name := "Sony DualShock 4 Wireless Controller" if model == .DualShock4 else "Sony DualSense Wireless Controller"
+        disp_name := string(cstring(&name_buf[0])) if (name_rc >= 0 && name_buf[0] != 0) else default_name
+        transport := DS4_Transport.Bluetooth if info.bustype == BUS_BLUETOOTH else DS4_Transport.USB
+
+        append(&out, Platform_Device_Desc{
+            kind      = .Gamepad,
+            model     = model,
+            vid       = vid,
+            pid       = pid,
+            transport = transport,
+            name      = strings.clone(disp_name, allocator),
+            path      = strings.clone(path, allocator),
+        })
+    }
+
+    return out[:]
 }
 
 platform_open_device :: proc(kind: Device_Kind, model: Controller_Model, path: string) -> Platform_Device_Handle {
@@ -205,10 +361,37 @@ platform_open_device :: proc(kind: Device_Kind, model: Controller_Model, path: s
     h.kind = kind
     h.model = model
     h.evdev.fd = -1
-    if len(path) > 0 {
-        if dev, ok := open_evdev_device(path, kind); ok {
-            h.evdev = dev
-            h.open = true
+
+    target_path := path
+    if len(target_path) == 0 {
+        switch kind {
+        case .Keyboard, .Mouse:
+            if discovered, ok := discover_evdev_path(kind, context.temp_allocator); ok {
+                target_path = discovered
+            }
+        case .Gamepad:
+            pads := platform_enumerate_gamepads(context.temp_allocator)
+            for p in pads {
+                if p.model == model {
+                    target_path = p.path
+                    break
+                }
+            }
+        case .Unknown:
+        }
+    }
+
+    if len(target_path) > 0 {
+        if kind == .Gamepad {
+            if dev, ok := open_hidraw_device(target_path, model); ok {
+                h.evdev = dev
+                h.open = true
+            }
+        } else {
+            if dev, ok := open_evdev_device(target_path, kind); ok {
+                h.evdev = dev
+                h.open = true
+            }
         }
     }
     return Platform_Device_Handle(h)
