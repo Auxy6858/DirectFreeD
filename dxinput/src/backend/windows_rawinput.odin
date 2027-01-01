@@ -118,15 +118,17 @@ Win_Device_Handle :: struct {
     prev_mbuttons: [8]u8,
 
     // HID Gamepad (DualShock 4 / DualSense)
-    hid_file:     win.HANDLE,
-    can_write:    bool,
-    disconnected: bool,
-    stop_event:   win.HANDLE,
-    read_event:   win.HANDLE,
-    thread:       win.HANDLE,
-    lock:         win.CRITICAL_SECTION,
-    ds_state:     DualShock_State,
-    ds_calib:     DS4_Calibration,
+    hid_file:       win.HANDLE,
+    can_write:      bool,
+    disconnected:   bool,
+    stop_requested: bool,
+    stop_event:     win.HANDLE,
+    read_event:     win.HANDLE,
+    notify_event:   rawptr,
+    thread:         win.HANDLE,
+    lock:           win.CRITICAL_SECTION,
+    ds_state:       DualShock_State,
+    ds_calib:       DS4_Calibration,
 }
 
 @(private)
@@ -345,7 +347,7 @@ hid_reader_thread :: proc "system" (param: rawptr) -> win.DWORD {
     handles := [2]win.HANDLE{h.stop_event, h.read_event}
 
     for {
-        if win.WaitForSingleObject(h.stop_event, 0) == win.WAIT_OBJECT_0 {
+        if sync.atomic_load(&h.stop_requested) || win.WaitForSingleObject(h.stop_event, 0) == win.WAIT_OBJECT_0 {
             break
         }
         win.ResetEvent(h.read_event)
@@ -367,7 +369,7 @@ hid_reader_thread :: proc "system" (param: rawptr) -> win.DWORD {
                     break
                 }
                 if !win.GetOverlappedResult(h.hid_file, &ov, &bytes_read, false) {
-                    if win.WaitForSingleObject(h.stop_event, 0) == win.WAIT_OBJECT_0 {
+                    if sync.atomic_load(&h.stop_requested) || win.WaitForSingleObject(h.stop_event, 0) == win.WAIT_OBJECT_0 {
                         break
                     }
                     gerr := win.GetLastError()
@@ -387,9 +389,18 @@ hid_reader_thread :: proc "system" (param: rawptr) -> win.DWORD {
         if bytes_read > 0 {
             parsed: DualShock_State
             if win_feed_dualshock_hid(&parsed, h.model, report_buf[:bytes_read]) {
+                changed := false
                 win.EnterCriticalSection(&h.lock)
-                h.ds_state = parsed
+                if parsed != h.ds_state {
+                    h.ds_state = parsed
+                    changed = true
+                }
                 win.LeaveCriticalSection(&h.lock)
+                if changed {
+                    if ev := sync.atomic_load(&h.notify_event); ev != nil {
+                        _ = win.SetEvent(win.HANDLE(ev))
+                    }
+                }
             }
         }
     }
@@ -517,42 +528,34 @@ platform_close_device :: proc(handle: Platform_Device_Handle) {
     h := cast(^Win_Device_Handle)handle
 
     if h.thread != nil {
+        STILL_ACTIVE :: win.DWORD(259)
+        sync.atomic_store(&h.stop_requested, true)
         if h.stop_event != nil {
-            win.SetEvent(h.stop_event)
+            _ = win.SetEvent(h.stop_event)
         }
         if h.hid_file != win.INVALID_HANDLE_VALUE {
             _ = win.CancelIoEx(h.hid_file, nil)
         }
-        wait_res := win.WaitForSingleObject(h.thread, 1000)
-        if wait_res == win.WAIT_TIMEOUT {
+        for {
+            wait_res := win.WaitForSingleObject(h.thread, 1000)
+            if wait_res == win.WAIT_OBJECT_0 {
+                break
+            }
             if h.stop_event != nil {
-                win.SetEvent(h.stop_event)
+                _ = win.SetEvent(h.stop_event)
             }
             if h.hid_file != win.INVALID_HANDLE_VALUE {
                 _ = win.CancelIoEx(h.hid_file, nil)
             }
-            wait_res = win.WaitForSingleObject(h.thread, win.INFINITE)
-        }
-        if wait_res != win.WAIT_OBJECT_0 {
-            STILL_ACTIVE :: win.DWORD(259)
-            exit_code: win.DWORD
-            if win.GetExitCodeThread(h.thread, &exit_code) && exit_code == STILL_ACTIVE {
-                if h.stop_event != nil {
-                    win.SetEvent(h.stop_event)
-                }
-                if h.hid_file != win.INVALID_HANDLE_VALUE {
-                    _ = win.CancelIoEx(h.hid_file, nil)
-                }
-                wait_res = win.WaitForSingleObject(h.thread, win.INFINITE)
-                if wait_res != win.WAIT_OBJECT_0 && win.GetExitCodeThread(h.thread, &exit_code) && exit_code == STILL_ACTIVE {
-                    platform_debug_log("platform_close_device: reader thread still active after wait failure; closing thread handle only")
-                    win.CloseHandle(h.thread)
-                    h.thread = nil
-                    return
-                }
+            if wait_res == win.WAIT_TIMEOUT {
+                continue
             }
-            // Thread already exited or thread handle is invalid; proceed with full teardown to avoid leaking handles/memory.
-            platform_debug_log("platform_close_device: reader thread wait returned non-object status; proceeding with teardown")
+            exit_code: win.DWORD
+            if !win.GetExitCodeThread(h.thread, &exit_code) || exit_code != STILL_ACTIVE {
+                platform_debug_log("platform_close_device: reader thread wait returned non-object status; proceeding with teardown")
+                break
+            }
+            win.Sleep(1)
         }
         win.CloseHandle(h.thread)
         h.thread = nil
@@ -697,4 +700,17 @@ platform_is_window_foreground :: proc(hwnd: rawptr) -> bool {
         return true
     }
     return win.GetForegroundWindow() == win.HWND(hwnd)
+}
+
+platform_set_event_notification :: proc(handle: Platform_Device_Handle, event_handle: rawptr) {
+    if handle == nil {
+        return
+    }
+    sync.atomic_store(&(cast(^Win_Device_Handle)handle).notify_event, event_handle)
+}
+
+platform_signal_event :: proc(event_handle: rawptr) {
+    if event_handle != nil {
+        _ = win.SetEvent(win.HANDLE(event_handle))
+    }
 }

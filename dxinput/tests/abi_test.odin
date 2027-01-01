@@ -1326,5 +1326,188 @@ test_xinput_battery_wired_before_get_state :: proc(t: ^testing.T) {
     testing.expect_value(t, batt.BatteryType, di.BATTERY_TYPE_WIRED)
 }
 
+@(private)
+g_test_signal_count: int
+@(private)
+g_test_last_signal_handle: rawptr
+
+@(private)
+test_record_event_signal :: proc(h: rawptr) {
+    g_test_signal_count += 1
+    g_test_last_signal_handle = h
+}
+
+@(test)
+test_dualsense_force_feedback :: proc(t: ^testing.T) {
+    iid := di.IID_IDirectInput8A
+    raw: di.LPVOID
+    testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid, &raw, nil), di.DI_OK)
+    di8 := cast(^di.IDirectInput8A)raw
+
+    guid_ds5 := di.GUID_DualSense
+    pad: ^di.IDirectInputDevice8A
+    testing.expect_value(t, di8.lpVtbl.CreateDevice(di8, &guid_ds5, &pad, nil), di.DI_OK)
+
+    caps := di.DIDEVCAPS{dwSize = size_of(di.DIDEVCAPS)}
+    testing.expect_value(t, pad.lpVtbl.GetCapabilities(pad, &caps), di.DI_OK)
+    testing.expect(t, (caps.dwFlags & di.DIDC_FORCEFEEDBACK) != 0)
+
+    ff_gain := di.DIPROPDWORD{
+        diph = {
+            dwSize       = size_of(di.DIPROPDWORD),
+            dwHeaderSize = size_of(di.DIPROPHEADER),
+            dwHow        = di.DIPH_DEVICE,
+        },
+        dwData = 8000,
+    }
+    testing.expect_value(t, pad.lpVtbl.SetProperty(pad, di.DIPROP_FFGAIN, &ff_gain.diph), di.DI_OK)
+
+    cf := di.DICONSTANTFORCE{lMagnitude = 5000}
+    eff_params := di.DIEFFECT{
+        dwSize                = size_of(di.DIEFFECT),
+        dwGain                = 10000,
+        cbTypeSpecificParams  = size_of(di.DICONSTANTFORCE),
+        lpvTypeSpecificParams = &cf,
+    }
+    g_cf := di.GUID_ConstantForce
+    eff: ^di.IDirectInputEffect
+    testing.expect_value(t, pad.lpVtbl.CreateEffect(pad, &g_cf, &eff_params, &eff, nil), di.DI_OK)
+    testing.expect_value(t, eff.lpVtbl.Start(eff, 1, 0), di.DI_OK)
+
+    pkt := di.get_last_ds4_output_report(pad)
+    testing.expect_value(t, len(pkt), 48)
+    testing.expect_value(t, pkt[0], u8(0x02))
+    testing.expect_value(t, pkt[1], u8(0x03))
+    testing.expect_value(t, pkt[3], u8(102))
+    testing.expect_value(t, pkt[4], u8(102))
+
+    testing.expect_value(t, pad.lpVtbl.SendForceFeedbackCommand(pad, di.DISFFC_STOPALL), di.DI_OK)
+    pkt = di.get_last_ds4_output_report(pad)
+    testing.expect_value(t, len(pkt), 48)
+    testing.expect_value(t, pkt[3], u8(0))
+    testing.expect_value(t, pkt[4], u8(0))
+
+    testing.expect_value(t, eff.lpVtbl.Start(eff, 1, 0), di.DI_OK)
+    pkt = di.get_last_ds4_output_report(pad)
+    testing.expect_value(t, pkt[3], u8(102))
+    testing.expect_value(t, eff.lpVtbl.Stop(eff), di.DI_OK)
+    pkt = di.get_last_ds4_output_report(pad)
+    testing.expect_value(t, pkt[3], u8(0))
+    testing.expect_value(t, pkt[4], u8(0))
+
+    testing.expect_value(t, eff.lpVtbl.Release(eff), di.DWORD(0))
+    testing.expect_value(t, pad.lpVtbl.Release(pad), di.DWORD(0))
+    testing.expect_value(t, di8.lpVtbl.Release(di8), di.DWORD(0))
+    testing.expect_value(t, di.DllCanUnloadNow(), di.S_OK)
+}
+
+@(test)
+test_event_notification_signaling :: proc(t: ^testing.T) {
+    g_test_signal_count = 0
+    g_test_last_signal_handle = nil
+    b.set_test_event_signaler(test_record_event_signal)
+    defer b.set_test_event_signaler(nil)
+
+    iid_a := di.IID_IDirectInput8A
+    raw_a: di.LPVOID
+    testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid_a, &raw_a, nil), di.DI_OK)
+    di8a := cast(^di.IDirectInput8A)raw_a
+
+    iid_w := di.IID_IDirectInput8W
+    raw_w: di.LPVOID
+    testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid_w, &raw_w, nil), di.DI_OK)
+    di8w := cast(^di.IDirectInput8W)raw_w
+
+    // 1. Keyboard via IDirectInputDevice8A
+    guid_kbd := di.GUID_SysKeyboard
+    kbd: ^di.IDirectInputDevice8A
+    testing.expect_value(t, di8a.lpVtbl.CreateDevice(di8a, &guid_kbd, &kbd, nil), di.DI_OK)
+    kbd_ev := di.HANDLE(uintptr(0x1111))
+    testing.expect_value(t, kbd.lpVtbl.SetEventNotification(kbd, kbd_ev), di.DI_OK)
+    testing.expect_value(t, kbd.lpVtbl.Acquire(kbd), di.DI_OK)
+    testing.expect_value(t, kbd.lpVtbl.SetEventNotification(kbd, nil), di.DIERR_ACQUIRED)
+
+    di.inject_keyboard_event(kbd, 0x1E, true, 100)
+    testing.expect_value(t, g_test_signal_count, 1)
+    testing.expect_value(t, g_test_last_signal_handle, kbd_ev)
+
+    // Same key state with buffer_size == 0 must not signal again.
+    di.inject_keyboard_event(kbd, 0x1E, true, 101)
+    testing.expect_value(t, g_test_signal_count, 1)
+
+    // Enable buffering and inject same state -> new buffered event must signal.
+    testing.expect_value(t, kbd.lpVtbl.Unacquire(kbd), di.DI_OK)
+    buf_prop := di.DIPROPDWORD{
+        diph = {
+            dwSize       = size_of(di.DIPROPDWORD),
+            dwHeaderSize = size_of(di.DIPROPHEADER),
+            dwHow        = di.DIPH_DEVICE,
+        },
+        dwData = 8,
+    }
+    testing.expect_value(t, kbd.lpVtbl.SetProperty(kbd, di.DIPROP_BUFFERSIZE, &buf_prop.diph), di.DI_OK)
+    testing.expect_value(t, kbd.lpVtbl.Acquire(kbd), di.DI_OK)
+    di.inject_keyboard_event(kbd, 0x1E, true, 102)
+    testing.expect_value(t, g_test_signal_count, 2)
+
+    // Clearing handle after unacquire stops signaling.
+    testing.expect_value(t, kbd.lpVtbl.Unacquire(kbd), di.DI_OK)
+    testing.expect_value(t, kbd.lpVtbl.SetEventNotification(kbd, nil), di.DI_OK)
+    di.inject_keyboard_event(kbd, 0x1E, false, 103)
+    testing.expect_value(t, g_test_signal_count, 2)
+
+    // 2. Gamepad (DS4) via IDirectInputDevice8A
+    guid_ds4 := di.GUID_DualShock4
+    pad: ^di.IDirectInputDevice8A
+    testing.expect_value(t, di8a.lpVtbl.CreateDevice(di8a, &guid_ds4, &pad, nil), di.DI_OK)
+    pad_ev := di.HANDLE(uintptr(0x2222))
+    testing.expect_value(t, pad.lpVtbl.SetEventNotification(pad, pad_ev), di.DI_OK)
+    testing.expect_value(t, pad.lpVtbl.Acquire(pad), di.DI_OK)
+    testing.expect_value(t, pad.lpVtbl.SetEventNotification(pad, pad_ev), di.DIERR_ACQUIRED)
+
+    usb: [64]u8
+    usb[0] = b.DS4_REPORT_ID_USB_INPUT
+    usb[1] = 128
+    usb[2] = 128
+    usb[3] = 128
+    usb[4] = 128
+    usb[5] = 0x20 | 8 // Cross + neutral dpad
+    testing.expect(t, di.inject_dualshock_report(pad, usb[:]))
+    testing.expect_value(t, g_test_signal_count, 3)
+    testing.expect_value(t, g_test_last_signal_handle, pad_ev)
+
+    // Identical report must not signal again.
+    testing.expect(t, di.inject_dualshock_report(pad, usb[:]))
+    testing.expect_value(t, g_test_signal_count, 3)
+
+    // 3. Mouse via IDirectInputDevice8W
+    guid_mouse := di.GUID_SysMouse
+    mouse_w: ^di.IDirectInputDevice8W
+    testing.expect_value(t, di8w.lpVtbl.CreateDevice(di8w, &guid_mouse, &mouse_w, nil), di.DI_OK)
+    mouse_ev := di.HANDLE(uintptr(0x3333))
+    testing.expect_value(t, mouse_w.lpVtbl.SetEventNotification(mouse_w, mouse_ev), di.DI_OK)
+    testing.expect_value(t, mouse_w.lpVtbl.Acquire(mouse_w), di.DI_OK)
+    testing.expect_value(t, mouse_w.lpVtbl.SetEventNotification(mouse_w, nil), di.DIERR_ACQUIRED)
+
+    iid_deva := di.IID_IDirectInputDevice8A
+    mouse_a_raw: di.LPVOID
+    testing.expect_value(t, mouse_w.lpVtbl.QueryInterface(mouse_w, &iid_deva, &mouse_a_raw), di.S_OK)
+    mouse_a := cast(^di.IDirectInputDevice8A)mouse_a_raw
+
+    di.inject_mouse_delta(mouse_a, 0, 0, 0)
+    testing.expect_value(t, g_test_signal_count, 3)
+    di.inject_mouse_delta(mouse_a, 5, -3, 0)
+    testing.expect_value(t, g_test_signal_count, 4)
+    testing.expect_value(t, g_test_last_signal_handle, mouse_ev)
+
+    testing.expect_value(t, mouse_a.lpVtbl.Release(mouse_a), di.DWORD(1))
+    testing.expect_value(t, mouse_w.lpVtbl.Release(mouse_w), di.DWORD(0))
+    testing.expect_value(t, pad.lpVtbl.Release(pad), di.DWORD(0))
+    testing.expect_value(t, kbd.lpVtbl.Release(kbd), di.DWORD(0))
+    testing.expect_value(t, di8w.lpVtbl.Release(di8w), di.DWORD(0))
+    testing.expect_value(t, di8a.lpVtbl.Release(di8a), di.DWORD(0))
+    testing.expect_value(t, di.DllCanUnloadNow(), di.S_OK)
+}
+
 
 

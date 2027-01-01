@@ -557,3 +557,7 @@ platform_is_device_connected :: proc(handle: Platform_Device_Handle) -> bool {
 }
 
 platform_debug_log :: proc(msg: string) {}
+
+platform_set_event_notification :: proc(handle: Platform_Device_Handle, event_handle: rawptr) {}
+
+platform_signal_event :: proc(event_handle: rawptr) {}

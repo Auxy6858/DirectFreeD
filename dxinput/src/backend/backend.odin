@@ -63,3 +63,23 @@ enumerate_gamepads :: proc(allocator := context.allocator) -> []Platform_Device_
     }
     return platform_enumerate_gamepads(allocator)
 }
+
+Test_Event_Signaler :: proc(event_handle: rawptr)
+
+@(private)
+g_test_event_signaler: Test_Event_Signaler = nil
+
+set_test_event_signaler :: proc(fn: Test_Event_Signaler) {
+    g_test_event_signaler = fn
+}
+
+signal_event :: proc(event_handle: rawptr) {
+    if event_handle == nil {
+        return
+    }
+    if g_test_event_signaler != nil {
+        g_test_event_signaler(event_handle)
+        return
+    }
+    platform_signal_event(event_handle)
+}
