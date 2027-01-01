@@ -171,12 +171,45 @@ device_hid_usage :: proc "contextless" (kind: b.Device_Kind) -> (usage_page: WOR
 }
 
 @(private)
+gamepad_instance_guid :: proc "contextless" (model: b.Controller_Model, model_index: u16) -> GUID {
+    g := GUID_DualShock4 if model == .DualShock4 else GUID_DualSense
+    g.Data2 = model_index
+    return g
+}
+
+@(private)
+parse_gamepad_instance_guid :: proc "contextless" (guid: GUID) -> (model: b.Controller_Model, model_index: int, ok: bool) {
+    base := guid
+    base.Data2 = 0
+    if base == GUID_DualShock4 {
+        return .DualShock4, int(guid.Data2), true
+    }
+    if base == GUID_DualSense {
+        return .DualSense, int(guid.Data2), true
+    }
+    return .Unknown, 0, false
+}
+
+@(private)
+gamepad_product_guid :: proc "contextless" (fallback: GUID, kind: b.Device_Kind, ds_model: b.Controller_Model) -> GUID {
+    if kind == .Gamepad {
+        if ds_model == .DualShock4 {
+            return GUID_DualShock4
+        }
+        if ds_model == .DualSense {
+            return GUID_DualSense
+        }
+    }
+    return fallback
+}
+
+@(private)
 fill_device_instance_a :: proc "contextless" (guid: GUID, kind: b.Device_Kind, ds_model: b.Controller_Model, out: ^DIDEVICEINSTANCEA) {
     sz := out.dwSize
     out^ = {}
     out.dwSize = sz if sz > 0 else size_of(DIDEVICEINSTANCEA)
     out.guidInstance = guid
-    out.guidProduct = guid
+    out.guidProduct = gamepad_product_guid(guid, kind, ds_model)
     iname, pname, dtype := device_names(kind, ds_model)
     out.dwDevType = dtype
     out.wUsagePage, out.wUsage = device_hid_usage(kind)
@@ -190,7 +223,7 @@ fill_device_instance_w :: proc "contextless" (guid: GUID, kind: b.Device_Kind, d
     out^ = {}
     out.dwSize = sz if sz > 0 else size_of(DIDEVICEINSTANCEW)
     out.guidInstance = guid
-    out.guidProduct = guid
+    out.guidProduct = gamepad_product_guid(guid, kind, ds_model)
     iname, pname, dtype := device_names(kind, ds_model)
     out.dwDevType = dtype
     out.wUsagePage, out.wUsage = device_hid_usage(kind)
@@ -415,35 +448,36 @@ new_class_factory :: proc() -> ^IClassFactory {
 }
 
 @(private)
-resolve_device_guid :: proc(guid: GUID) -> (kind: b.Device_Kind, model: b.Controller_Model, vid, pid: u16, path: string, ok: bool) {
+resolve_device_guid :: proc(guid: GUID) -> (kind: b.Device_Kind, model: b.Controller_Model, vid, pid: u16, joystick_id: DWORD, path: string, ok: bool) {
     if guid == GUID_SysKeyboard {
-        return .Keyboard, .Unknown, 0, 0, "", true
+        return .Keyboard, .Unknown, 0, 0, 0, "", true
     } else if guid == GUID_SysMouse {
-        return .Mouse, .Unknown, 0, 0, "", true
-    } else if guid == GUID_DualShock4 {
-        // Prefer live hardware path if attached on Windows.
+        return .Mouse, .Unknown, 0, 0, 0, "", true
+    } else if pad_model, model_index, is_pad := parse_gamepad_instance_guid(guid); is_pad {
         pads := b.enumerate_gamepads(context.temp_allocator)
-        for p in pads {
-            if p.model == .DualShock4 {
-                return .Gamepad, .DualShock4, p.vid, p.pid, strings.clone(p.path), true
+        seen := 0
+        for p, global_idx in pads {
+            if p.model == pad_model {
+                if seen == model_index {
+                    return .Gamepad, pad_model, p.vid, p.pid, DWORD(global_idx), strings.clone(p.path), true
+                }
+                seen += 1
             }
         }
-        return .Gamepad, .DualShock4, b.SONY_VENDOR_ID, b.DS4_PID_V2, "", true
-    } else if guid == GUID_DualSense {
-        pads := b.enumerate_gamepads(context.temp_allocator)
-        for p in pads {
-            if p.model == .DualSense {
-                return .Gamepad, .DualSense, p.vid, p.pid, strings.clone(p.path), true
-            }
+        // Preserve virtual fallback for index 0 when no hardware pad of that model is attached
+        // (used by synthetic report-injection tests); reject out-of-range indices.
+        if model_index == 0 && seen == 0 {
+            default_pid := b.DS4_PID_V2 if pad_model == .DualShock4 else b.DUALSENSE_PID
+            return .Gamepad, pad_model, b.SONY_VENDOR_ID, default_pid, 0, "", true
         }
-        return .Gamepad, .DualSense, b.SONY_VENDOR_ID, b.DUALSENSE_PID, "", true
+        return .Unknown, .Unknown, 0, 0, 0, "", false
     }
-    return .Unknown, .Unknown, 0, 0, "", false
+    return .Unknown, .Unknown, 0, 0, 0, "", false
 }
 
 @(private)
 create_device_impl :: proc(parent: ^DirectInput8_Impl, guid: GUID) -> (^DirectInputDevice8_Impl, HRESULT) {
-    kind, model, vid, pid, path, ok := resolve_device_guid(guid)
+    kind, model, vid, pid, joystick_id, path, ok := resolve_device_guid(guid)
     if !ok {
         return nil, DIERR_DEVICENOTREG
     }
@@ -457,7 +491,7 @@ create_device_impl :: proc(parent: ^DirectInput8_Impl, guid: GUID) -> (^DirectIn
     dev.ds_model     = model
     dev.vid          = vid
     dev.pid          = pid
-    dev.joystick_id  = 0
+    dev.joystick_id  = joystick_id
     dev.device_path  = path
     dev.buffer_size  = DEFAULT_BUFFER_SIZE
     dev.axis_mode    = DIPROPAXISMODE_REL if kind == .Mouse else DIPROPAXISMODE_ABS
@@ -672,8 +706,18 @@ di8a_enum_devices :: proc "stdcall" (this: ^IDirectInput8A, dwDevType: DWORD, cb
     if enum_dev_matches(dwDevType, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD, .Gamepad) {
         if attached_only {
             pads := b.enumerate_gamepads(context.temp_allocator)
+            ds4_idx := u16(0)
+            ds5_idx := u16(0)
             for p in pads {
-                guid := GUID_DualShock4 if p.model == .DualShock4 else GUID_DualSense
+                idx: u16
+                if p.model == .DualShock4 {
+                    idx = ds4_idx
+                    ds4_idx += 1
+                } else {
+                    idx = ds5_idx
+                    ds5_idx += 1
+                }
+                guid := gamepad_instance_guid(p.model, idx)
                 inst: DIDEVICEINSTANCEA
                 fill_device_instance_a(guid, .Gamepad, p.model, &inst)
                 if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
@@ -719,8 +763,18 @@ di8w_enum_devices :: proc "stdcall" (this: ^IDirectInput8W, dwDevType: DWORD, cb
     if enum_dev_matches(dwDevType, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD, .Gamepad) {
         if attached_only {
             pads := b.enumerate_gamepads(context.temp_allocator)
+            ds4_idx := u16(0)
+            ds5_idx := u16(0)
             for p in pads {
-                guid := GUID_DualShock4 if p.model == .DualShock4 else GUID_DualSense
+                idx: u16
+                if p.model == .DualShock4 {
+                    idx = ds4_idx
+                    ds4_idx += 1
+                } else {
+                    idx = ds5_idx
+                    ds5_idx += 1
+                }
+                guid := gamepad_instance_guid(p.model, idx)
                 inst: DIDEVICEINSTANCEW
                 fill_device_instance_w(guid, .Gamepad, p.model, &inst)
                 if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
@@ -752,23 +806,15 @@ di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
     if g == GUID_SysKeyboard || g == GUID_SysMouse {
         return DI_OK
     }
-    if g == GUID_DualShock4 {
+    if pad_model, model_index, is_pad := parse_gamepad_instance_guid(g); is_pad {
         pads := b.enumerate_gamepads(context.temp_allocator)
+        count := 0
         for p in pads {
-            if p.model == .DualShock4 {
-                return DI_OK
+            if p.model == pad_model {
+                count += 1
             }
         }
-        return DI_NOTATTACHED
-    }
-    if g == GUID_DualSense {
-        pads := b.enumerate_gamepads(context.temp_allocator)
-        for p in pads {
-            if p.model == .DualSense {
-                return DI_OK
-            }
-        }
-        return DI_NOTATTACHED
+        return DI_OK if model_index < count else DI_NOTATTACHED
     }
     return DI_NOTATTACHED
 }
@@ -904,15 +950,20 @@ jc_get_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc
         return DIERR_NOMOREITEMS
     }
     pad := pads[idJoy]
+    model_idx := u16(0)
+    for i in 0 ..< int(idJoy) {
+        if pads[i].model == pad.model {
+            model_idx += 1
+        }
+    }
     sz := pjc.dwSize
     clear_sz := min(int(sz), size_of(DIJOYCONFIG))
     mem.zero(pjc, clear_sz)
     pjc.dwSize = sz
+    pjc.guidInstance = gamepad_instance_guid(pad.model, model_idx)
     if pad.model == .DualShock4 {
-        pjc.guidInstance = GUID_DualShock4
         copy_utf16_name(pjc.wszType[:], "VID_054C&PID_09CC")
     } else {
-        pjc.guidInstance = GUID_DualSense
         copy_utf16_name(pjc.wszType[:], "VID_054C&PID_0CE6")
     }
     pjc.hwc.hws.dwFlags = JOY_HWS_ISGAMEPAD | JOY_HWS_HASZ | JOY_HWS_HASR | JOY_HWS_HASPOV

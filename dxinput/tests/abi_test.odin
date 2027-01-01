@@ -1211,7 +1211,120 @@ when ODIN_OS == .Linux {
         set_bit(rel_bits[:], u32(b.REL_Y))
         set_bit(key_bits[:], u32(b.BTN_LEFT))
         testing.expect_value(t, b.classify_evdev_caps(ev_bits[:], key_bits[:], rel_bits[:]), b.Device_Kind.Mouse)
+
+        // HID report descriptor filtering
+        testing.expect_value(t, size_of(b.Hidraw_Report_Descriptor), 4100)
+        gamepad_desc := [?]u8{0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0xC0} // Generic Desktop / Gamepad
+        joystick_desc := [?]u8{0x05, 0x01, 0x09, 0x04, 0xA1, 0x01, 0xC0} // Generic Desktop / Joystick
+        vendor_desc := [?]u8{0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0xC0} // Vendor-defined
+        consumer_desc := [?]u8{0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0xC0} // Consumer Control
+        testing.expect(t, b.hid_descriptor_is_gamepad(gamepad_desc[:]))
+        testing.expect(t, b.hid_descriptor_is_gamepad(joystick_desc[:]))
+        testing.expect(t, !b.hid_descriptor_is_gamepad(vendor_desc[:]))
+        testing.expect(t, !b.hid_descriptor_is_gamepad(consumer_desc[:]))
     }
 }
+
+@(test)
+test_multiple_directinput_controllers_distinct_guids :: proc(t: ^testing.T) {
+    defer b.set_test_gamepad_enumerator(nil)
+
+    enum_two_ds4 :: proc(allocator: runtime.Allocator) -> []b.Platform_Device_Desc {
+        out := make([]b.Platform_Device_Desc, 2, allocator)
+        out[0] = b.Platform_Device_Desc{kind = .Gamepad, model = .DualShock4, vid = b.SONY_VENDOR_ID, pid = b.DS4_PID_V2, transport = .USB, name = "DS4 0", path = "mock://ds4-0"}
+        out[1] = b.Platform_Device_Desc{kind = .Gamepad, model = .DualShock4, vid = b.SONY_VENDOR_ID, pid = b.DS4_PID_V2, transport = .USB, name = "DS4 1", path = "mock://ds4-1"}
+        return out
+    }
+    b.set_test_gamepad_enumerator(enum_two_ds4)
+
+    iid := di.IID_IDirectInput8A
+    raw: di.LPVOID
+    testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid, &raw, nil), di.DI_OK)
+    di8 := cast(^di.IDirectInput8A)raw
+
+    Multi_Ctx :: struct {
+        count:    int,
+        inst:     [4]di.GUID,
+        product:  [4]di.GUID,
+    }
+    cb :: proc "stdcall" (lpddi: ^di.DIDEVICEINSTANCEA, pvRef: di.LPVOID) -> di.BOOL {
+        ctx := cast(^Multi_Ctx)pvRef
+        if ctx.count < len(ctx.inst) {
+            ctx.inst[ctx.count]    = lpddi.guidInstance
+            ctx.product[ctx.count] = lpddi.guidProduct
+        }
+        ctx.count += 1
+        return di.DIENUM_CONTINUE
+    }
+
+    ctx: Multi_Ctx
+    testing.expect_value(t, di8.lpVtbl.EnumDevices(di8, di.DI8DEVTYPE_JOYSTICK, cb, &ctx, di.DIEDFL_ATTACHEDONLY), di.DI_OK)
+    testing.expect_value(t, ctx.count, 2)
+    testing.expect(t, ctx.inst[0] != ctx.inst[1])
+    testing.expect_value(t, ctx.product[0], di.GUID_DualShock4)
+    testing.expect_value(t, ctx.product[1], di.GUID_DualShock4)
+
+    // GetDeviceStatus validates per-model index.
+    g0 := ctx.inst[0]
+    g1 := ctx.inst[1]
+    g2 := di.GUID_DualShock4
+    g2.Data2 = 2
+    testing.expect_value(t, di8.lpVtbl.GetDeviceStatus(di8, &g0), di.DI_OK)
+    testing.expect_value(t, di8.lpVtbl.GetDeviceStatus(di8, &g1), di.DI_OK)
+    testing.expect_value(t, di8.lpVtbl.GetDeviceStatus(di8, &g2), di.DI_NOTATTACHED)
+
+    // CreateDevice resolves each GUID to its own controller path and joystick ID.
+    pad0, pad1, pad2: ^di.IDirectInputDevice8A
+    testing.expect_value(t, di8.lpVtbl.CreateDevice(di8, &g0, &pad0, nil), di.DI_OK)
+    testing.expect_value(t, di8.lpVtbl.CreateDevice(di8, &g1, &pad1, nil), di.DI_OK)
+    testing.expect_value(t, di8.lpVtbl.CreateDevice(di8, &g2, &pad2, nil), di.DIERR_DEVICENOTREG)
+
+    jid0 := di.DIPROPDWORD{diph = {dwSize = size_of(di.DIPROPDWORD), dwHeaderSize = size_of(di.DIPROPHEADER), dwHow = di.DIPH_DEVICE}}
+    jid1 := di.DIPROPDWORD{diph = {dwSize = size_of(di.DIPROPDWORD), dwHeaderSize = size_of(di.DIPROPHEADER), dwHow = di.DIPH_DEVICE}}
+    testing.expect_value(t, pad0.lpVtbl.GetProperty(pad0, di.DIPROP_JOYSTICKID, &jid0.diph), di.DI_OK)
+    testing.expect_value(t, pad1.lpVtbl.GetProperty(pad1, di.DIPROP_JOYSTICKID, &jid1.diph), di.DI_OK)
+    testing.expect_value(t, jid0.dwData, di.DWORD(0))
+    testing.expect_value(t, jid1.dwData, di.DWORD(1))
+
+    gp0 := di.DIPROPGUIDANDPATH{diph = {dwSize = size_of(di.DIPROPGUIDANDPATH), dwHeaderSize = size_of(di.DIPROPHEADER), dwHow = di.DIPH_DEVICE}}
+    gp1 := di.DIPROPGUIDANDPATH{diph = {dwSize = size_of(di.DIPROPGUIDANDPATH), dwHeaderSize = size_of(di.DIPROPHEADER), dwHow = di.DIPH_DEVICE}}
+    testing.expect_value(t, pad0.lpVtbl.GetProperty(pad0, di.DIPROP_GUIDANDPATH, &gp0.diph), di.DI_OK)
+    testing.expect_value(t, pad1.lpVtbl.GetProperty(pad1, di.DIPROP_GUIDANDPATH, &gp1.diph), di.DI_OK)
+
+    wsz_eq :: proc(wsz: []di.WCHAR, expected: string) -> bool {
+        for i in 0 ..< len(expected) {
+            if i >= len(wsz) || wsz[i] != di.WCHAR(expected[i]) {
+                return false
+            }
+        }
+        return len(expected) < len(wsz) && wsz[len(expected)] == 0
+    }
+    testing.expect(t, wsz_eq(gp0.wszPath[:], "mock://ds4-0"))
+    testing.expect(t, wsz_eq(gp1.wszPath[:], "mock://ds4-1"))
+
+    testing.expect_value(t, pad1.lpVtbl.Release(pad1), di.DWORD(0))
+    testing.expect_value(t, pad0.lpVtbl.Release(pad0), di.DWORD(0))
+    testing.expect_value(t, di8.lpVtbl.Release(di8), di.DWORD(0))
+    testing.expect_value(t, di.DllCanUnloadNow(), di.S_OK)
+}
+
+@(test)
+test_xinput_battery_wired_before_get_state :: proc(t: ^testing.T) {
+    defer b.set_test_gamepad_enumerator(nil)
+    defer di.xinput_reset_for_tests()
+    di.xinput_reset_for_tests()
+
+    enum_usb_ds4 :: proc(allocator: runtime.Allocator) -> []b.Platform_Device_Desc {
+        out := make([]b.Platform_Device_Desc, 1, allocator)
+        out[0] = b.Platform_Device_Desc{kind = .Gamepad, model = .DualShock4, vid = b.SONY_VENDOR_ID, pid = b.DS4_PID_V2, transport = .USB, name = "DS4 USB", path = "mock://ds4-usb"}
+        return out
+    }
+    b.set_test_gamepad_enumerator(enum_usb_ds4)
+
+    batt: di.XINPUT_BATTERY_INFORMATION
+    testing.expect_value(t, di.XInputGetBatteryInformation(0, 0, &batt), di.ERROR_SUCCESS)
+    testing.expect_value(t, batt.BatteryType, di.BATTERY_TYPE_WIRED)
+}
+
 
 

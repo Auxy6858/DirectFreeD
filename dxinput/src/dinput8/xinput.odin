@@ -290,13 +290,14 @@ xinput_refresh_devices_locked :: proc() {
         slot.path        = strings.clone(p.path)
         slot.plat_handle = handle
         slot.state       = b.DualShock_State{
-            model     = p.model,
-            transport = p.transport,
-            left_x    = 128,
-            left_y    = 128,
-            right_x   = 128,
-            right_y   = 128,
-            dpad_hat  = 8,
+            model         = p.model,
+            transport     = p.transport,
+            usb_connected = p.transport == .USB,
+            left_x        = 128,
+            left_y        = 128,
+            right_x       = 128,
+            right_y       = 128,
+            dpad_hat      = 8,
         }
         slot.packet_num += 1
     }
@@ -476,6 +477,15 @@ XInputGetCapabilities :: proc "stdcall" (dwUserIndex: DWORD, dwFlags: DWORD, pCa
         return ERROR_DEVICE_NOT_CONNECTED
     }
 
+    if slot.plat_handle != nil {
+        prev := slot.state
+        b.platform_poll_gamepad(slot.plat_handle, &slot.state)
+        slot.transport = slot.state.transport
+        if slot.state != prev {
+            slot.packet_num += 1
+        }
+    }
+
     flags := XINPUT_CAPS_FFB_SUPPORTED
     if slot.state.transport == .Bluetooth {
         flags |= XINPUT_CAPS_WIRELESS
@@ -538,7 +548,17 @@ XInputGetBatteryInformation :: proc "stdcall" (dwUserIndex: DWORD, devType: BYTE
         return ERROR_DEVICE_NOT_CONNECTED
     }
 
-    btype := BATTERY_TYPE_WIRED if slot.state.usb_connected else BATTERY_TYPE_NIMH
+    if slot.plat_handle != nil {
+        prev := slot.state
+        b.platform_poll_gamepad(slot.plat_handle, &slot.state)
+        slot.transport = slot.state.transport
+        if slot.state != prev {
+            slot.packet_num += 1
+        }
+    }
+
+    is_wired := slot.state.usb_connected || slot.transport == .USB
+    btype := BATTERY_TYPE_WIRED if is_wired else BATTERY_TYPE_NIMH
     blevel := BATTERY_LEVEL_EMPTY
     switch slot.state.battery {
     case 0..=1: blevel = BATTERY_LEVEL_EMPTY

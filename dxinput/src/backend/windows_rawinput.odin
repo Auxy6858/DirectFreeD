@@ -472,6 +472,7 @@ platform_open_device :: proc(kind: Device_Kind, model: Controller_Model, path: s
                 if win.HidD_GetFeature(file, &bt_cal[0], len(bt_cal)) {
                     h.transport = .Bluetooth
                     h.ds_state.transport = .Bluetooth
+                    h.ds_state.usb_connected = false
                     _ = parse_ds4_calibration_bt(bt_cal[:], &h.ds_calib, true)
                     platform_debug_log("platform_open_device: HidD_GetFeature(0x05) detected Bluetooth")
                 } else {
@@ -481,6 +482,7 @@ platform_open_device :: proc(kind: Device_Kind, model: Controller_Model, path: s
                     if win.HidD_GetFeature(file, &usb_cal[0], len(usb_cal)) {
                         h.transport = .USB
                         h.ds_state.transport = .USB
+                        h.ds_state.usb_connected = true
                         _ = parse_ds4_calibration_usb(usb_cal[:], &h.ds_calib)
                         platform_debug_log("platform_open_device: HidD_GetFeature(0x02) detected USB")
                     } else {
@@ -522,7 +524,7 @@ platform_close_device :: proc(handle: Platform_Device_Handle) {
             _ = win.CancelIoEx(h.hid_file, nil)
         }
         wait_res := win.WaitForSingleObject(h.thread, 1000)
-        for wait_res == win.WAIT_TIMEOUT {
+        if wait_res == win.WAIT_TIMEOUT {
             if h.stop_event != nil {
                 win.SetEvent(h.stop_event)
             }
@@ -532,8 +534,25 @@ platform_close_device :: proc(handle: Platform_Device_Handle) {
             wait_res = win.WaitForSingleObject(h.thread, win.INFINITE)
         }
         if wait_res != win.WAIT_OBJECT_0 {
-            platform_debug_log("platform_close_device: reader thread wait failed; skipping teardown")
-            return
+            STILL_ACTIVE :: win.DWORD(259)
+            exit_code: win.DWORD
+            if win.GetExitCodeThread(h.thread, &exit_code) && exit_code == STILL_ACTIVE {
+                if h.stop_event != nil {
+                    win.SetEvent(h.stop_event)
+                }
+                if h.hid_file != win.INVALID_HANDLE_VALUE {
+                    _ = win.CancelIoEx(h.hid_file, nil)
+                }
+                wait_res = win.WaitForSingleObject(h.thread, win.INFINITE)
+                if wait_res != win.WAIT_OBJECT_0 && win.GetExitCodeThread(h.thread, &exit_code) && exit_code == STILL_ACTIVE {
+                    platform_debug_log("platform_close_device: reader thread still active after wait failure; closing thread handle only")
+                    win.CloseHandle(h.thread)
+                    h.thread = nil
+                    return
+                }
+            }
+            // Thread already exited or thread handle is invalid; proceed with full teardown to avoid leaking handles/memory.
+            platform_debug_log("platform_close_device: reader thread wait returned non-object status; proceeding with teardown")
         }
         win.CloseHandle(h.thread)
         h.thread = nil

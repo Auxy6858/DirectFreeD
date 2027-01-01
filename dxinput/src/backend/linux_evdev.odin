@@ -47,6 +47,87 @@ HIDIOCGRAWINFO     :: u32((2 << 30) | (size_of(Hidraw_Devinfo) << 16) | ('H' << 
 HIDIOCGRAWNAME_256 :: u32((2 << 30) | (256 << 16) | ('H' << 8) | 0x04)
 HIDIOCGFEATURE_41  :: u32((3 << 30) | (41 << 16) | ('H' << 8) | 0x07)
 
+HID_MAX_DESCRIPTOR_SIZE :: 4096
+
+Hidraw_Report_Descriptor :: struct {
+    size:  u32,
+    value: [HID_MAX_DESCRIPTOR_SIZE]u8,
+}
+
+HIDIOCGRDESCSIZE :: u32((2 << 30) | (4 << 16) | ('H' << 8) | 0x01)
+HIDIOCGRDESC     :: u32((2 << 30) | (size_of(Hidraw_Report_Descriptor) << 16) | ('H' << 8) | 0x02)
+
+// Returns true if a HID report descriptor defines a top-level Generic Desktop
+// Application collection for Joystick (0x04) or Gamepad (0x05).
+hid_descriptor_is_gamepad :: proc "contextless" (desc: []u8) -> bool {
+    usage_page := u32(0)
+    usage      := u32(0)
+    has_usage  := false
+    depth      := 0
+
+    i := 0
+    for i < len(desc) {
+        prefix := desc[i]
+        if prefix == 0xFE {
+            // Long item: [0xFE, data_size, tag, data...]
+            if i + 2 >= len(desc) {
+                break
+            }
+            data_len := int(desc[i + 1])
+            next := i + 3 + data_len
+            if next > len(desc) {
+                break
+            }
+            i = next
+            continue
+        }
+
+        size_code := prefix & 0x03
+        data_len  := 4 if size_code == 3 else int(size_code)
+        item_type := (prefix >> 2) & 0x03
+        tag       := (prefix >> 4) & 0x0F
+
+        if i + 1 + data_len > len(desc) {
+            break
+        }
+
+        val := u32(0)
+        for j in 0 ..< data_len {
+            val |= u32(desc[i + 1 + j]) << u32(j * 8)
+        }
+
+        switch item_type {
+        case 1: // Global
+            if tag == 0 {
+                usage_page = val
+            }
+        case 2: // Local
+            if tag == 0 && !has_usage {
+                usage = val
+                has_usage = true
+            }
+        case 0: // Main
+            if tag == 0x0A { // Collection
+                if depth == 0 && val == 0x01 { // Application Collection
+                    if usage_page == 0x01 && has_usage && (usage == 0x04 || usage == 0x05) {
+                        return true
+                    }
+                }
+                depth += 1
+            } else if tag == 0x0C { // End Collection
+                if depth > 0 {
+                    depth -= 1
+                }
+            }
+            usage = 0
+            has_usage = false
+        }
+
+        i += 1 + data_len
+    }
+    return false
+}
+
 @(private)
 evdev_bit_set :: #force_inline proc "contextless" (bits: []u8, bit: u32) -> bool {
     byte_idx := int(bit / 8)
@@ -324,17 +405,35 @@ platform_enumerate_gamepads :: proc(allocator := context.allocator) -> []Platfor
         }
         info: Hidraw_Devinfo
         info_rc := linux.ioctl(fd, HIDIOCGRAWINFO, uintptr(&info))
-        name_buf: [256]u8
-        name_rc := linux.ioctl(fd, HIDIOCGRAWNAME_256, uintptr(&name_buf[0]))
-        linux.close(fd)
-
         if info_rc < 0 {
+            linux.close(fd)
             continue
         }
         vid := u16(info.vendor)
         pid := u16(info.product)
         model, ok := is_dualshock_device(vid, pid)
         if !ok {
+            linux.close(fd)
+            continue
+        }
+
+        desc_size: i32
+        rdesc: Hidraw_Report_Descriptor
+        size_rc := linux.ioctl(fd, HIDIOCGRDESCSIZE, uintptr(&desc_size))
+        if size_rc < 0 || desc_size <= 0 || desc_size > HID_MAX_DESCRIPTOR_SIZE {
+            linux.close(fd)
+            continue
+        }
+        rdesc.size = u32(desc_size)
+        desc_rc := linux.ioctl(fd, HIDIOCGRDESC, uintptr(&rdesc))
+        name_buf: [256]u8
+        name_rc := linux.ioctl(fd, HIDIOCGRAWNAME_256, uintptr(&name_buf[0]))
+        linux.close(fd)
+
+        if desc_rc < 0 || rdesc.size == 0 || rdesc.size > HID_MAX_DESCRIPTOR_SIZE {
+            continue
+        }
+        if !hid_descriptor_is_gamepad(rdesc.value[:rdesc.size]) {
             continue
         }
 
