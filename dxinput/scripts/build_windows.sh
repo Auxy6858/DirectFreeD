@@ -2,7 +2,16 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ODIN="${ODIN:-/home/antigravity/.local/bin/odin}"
+if [[ -z "${ODIN:-}" ]]; then
+    if command -v odin >/dev/null 2>&1; then
+        ODIN="$(command -v odin)"
+    elif [[ -x "$HOME/.local/bin/odin" ]]; then
+        ODIN="$HOME/.local/bin/odin"
+    else
+        echo "ERROR: could not find 'odin' on PATH (set ODIN=/path/to/odin)" >&2
+        exit 1
+    fi
+fi
 
 rm -rf "$ROOT/build/win64" "$ROOT/build/win32"
 mkdir -p "$ROOT/build/win64" "$ROOT/build/win32"
