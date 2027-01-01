@@ -23,6 +23,48 @@ DllMain :: proc "stdcall" (hinstDLL: HINSTANCE, fdwReason: DWORD, lpvReserved: L
     return 1 // TRUE
 }
 
+@(private)
+dbg_append_str :: proc "contextless" (dst: []u8, pos: ^int, s: string) {
+    for i in 0 ..< len(s) {
+        if pos^ >= len(dst) { return }
+        dst[pos^] = s[i]
+        pos^ += 1
+    }
+}
+
+@(private)
+dbg_append_hex32 :: proc "contextless" (dst: []u8, pos: ^int, v: u32) {
+    hex := "0123456789ABCDEF"
+    for i := 7; i >= 0; i -= 1 {
+        if pos^ >= len(dst) { return }
+        dst[pos^] = hex[(v >> u32(i * 4)) & 0xF]
+        pos^ += 1
+    }
+}
+
+@(private)
+dbg_log_hex :: proc(label: string, v: u32) {
+    buf: [160]u8
+    pos := 0
+    dbg_append_str(buf[:], &pos, label)
+    dbg_append_str(buf[:], &pos, "0x")
+    dbg_append_hex32(buf[:], &pos, v)
+    b.platform_debug_log(string(buf[:pos]))
+}
+
+@(private)
+dbg_log_hex2 :: proc(l1: string, v1: u32, l2: string, v2: u32) {
+    buf: [192]u8
+    pos := 0
+    dbg_append_str(buf[:], &pos, l1)
+    dbg_append_str(buf[:], &pos, "0x")
+    dbg_append_hex32(buf[:], &pos, v1)
+    dbg_append_str(buf[:], &pos, l2)
+    dbg_append_str(buf[:], &pos, "0x")
+    dbg_append_hex32(buf[:], &pos, v2)
+    b.platform_debug_log(string(buf[:pos]))
+}
+
 @(export)
 DirectInput8Create :: proc "stdcall" (
     hinst:     HINSTANCE,
@@ -32,26 +74,53 @@ DirectInput8Create :: proc "stdcall" (
     punkOuter: ^IUnknown,
 ) -> HRESULT {
     context = runtime.default_context()
-    b.platform_debug_log("DirectInput8Create called")
+    {
+        buf: [192]u8
+        pos := 0
+        dbg_append_str(buf[:], &pos, "DirectInput8Create ver=0x")
+        dbg_append_hex32(buf[:], &pos, dwVersion)
+        dbg_append_str(buf[:], &pos, " riid=")
+        if riidltf != nil {
+            dbg_append_str(buf[:], &pos, "0x")
+            dbg_append_hex32(buf[:], &pos, riidltf.Data1)
+        } else {
+            dbg_append_str(buf[:], &pos, "nil")
+        }
+        dbg_append_str(buf[:], &pos, " outer=")
+        dbg_append_str(buf[:], &pos, "non-nil" if punkOuter != nil else "nil")
+        b.platform_debug_log(string(buf[:pos]))
+    }
+
     if ppvOut == nil || riidltf == nil {
+        b.platform_debug_log("DirectInput8Create -> E_POINTER")
         return E_POINTER
     }
     ppvOut^ = nil
 
     if punkOuter != nil {
+        b.platform_debug_log("DirectInput8Create -> CLASS_E_NOAGGREGATION")
         return CLASS_E_NOAGGREGATION
     }
     if dwVersion != DIRECTINPUT_VERSION {
+        b.platform_debug_log("DirectInput8Create -> DIERR_OLDDIRECTINPUTVERSION")
         return DIERR_OLDDIRECTINPUTVERSION
+    }
+    if riidltf^ == IID_IUnknown {
+        ppvOut^ = &new_direct_input_8(dwVersion).iface_a
+        b.platform_debug_log("DirectInput8Create -> DI_OK (IUnknown)")
+        return DI_OK
     }
     if riidltf^ == IID_IDirectInput8A {
         ppvOut^ = &new_direct_input_8(dwVersion).iface_a
+        b.platform_debug_log("DirectInput8Create -> DI_OK (A)")
         return DI_OK
     }
     if riidltf^ == IID_IDirectInput8W {
         ppvOut^ = &new_direct_input_8(dwVersion).iface_w
+        b.platform_debug_log("DirectInput8Create -> DI_OK (W)")
         return DI_OK
     }
+    b.platform_debug_log("DirectInput8Create -> E_NOINTERFACE")
     return E_NOINTERFACE
 }
 
@@ -65,6 +134,7 @@ DllCanUnloadNow :: proc "stdcall" () -> HRESULT {
 @(export)
 DllGetClassObject :: proc "stdcall" (rclsid: REFCLSID, riid: REFIID, ppv: ^LPVOID) -> HRESULT {
     context = runtime.default_context()
+    b.platform_debug_log("DllGetClassObject called")
     if ppv == nil {
         return E_POINTER
     }

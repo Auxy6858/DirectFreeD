@@ -519,24 +519,32 @@ cf_lock_server :: proc "stdcall" (this: ^IClassFactory, fLock: BOOL) -> HRESULT 
 
 @(private)
 di8_qi :: proc "stdcall" (self: ^DirectInput8_Impl, riid: REFIID, ppvOut: ^LPVOID) -> HRESULT {
-    if ppvOut == nil || riid == nil { return E_POINTER }
+    context = runtime.default_context()
+    if ppvOut == nil || riid == nil {
+        b.platform_debug_log("IDirectInput8::QueryInterface -> E_POINTER")
+        return E_POINTER
+    }
     if riid^ == IID_IUnknown || riid^ == IID_IDirectInput8A {
         ppvOut^ = &self.iface_a
         sync.atomic_add(&self.ref_count, 1)
+        dbg_log_hex("IDirectInput8::QueryInterface -> S_OK (A/IUnknown) riid=", riid.Data1)
         return S_OK
     }
     if riid^ == IID_IDirectInput8W {
         ppvOut^ = &self.iface_w
         sync.atomic_add(&self.ref_count, 1)
+        dbg_log_hex("IDirectInput8::QueryInterface -> S_OK (W) riid=", riid.Data1)
         return S_OK
     }
     ppvOut^ = nil
+    dbg_log_hex("IDirectInput8::QueryInterface -> E_NOINTERFACE riid=", riid.Data1)
     return E_NOINTERFACE
 }
 
 @(private)
 di8_release :: proc(self: ^DirectInput8_Impl) -> DWORD {
     rem := sync.atomic_sub(&self.ref_count, 1) - 1
+    dbg_log_hex("IDirectInput8::Release rem=", u32(rem))
     if rem <= 0 {
         free(self)
         sync.atomic_sub(&g_live_objects, 1)
@@ -555,10 +563,17 @@ di8_release :: proc(self: ^DirectInput8_Impl) -> DWORD {
 @(private)
 di8a_create_device :: proc "stdcall" (this: ^IDirectInput8A, rguid: REFGUID, out: ^^IDirectInputDevice8A, outer: ^IUnknown) -> HRESULT {
     context = runtime.default_context()
-    if rguid == nil || out == nil { return E_POINTER }
-    if outer != nil { return CLASS_E_NOAGGREGATION }
+    if rguid == nil || out == nil {
+        b.platform_debug_log("IDirectInput8A::CreateDevice -> E_POINTER")
+        return E_POINTER
+    }
+    if outer != nil {
+        b.platform_debug_log("IDirectInput8A::CreateDevice -> CLASS_E_NOAGGREGATION")
+        return CLASS_E_NOAGGREGATION
+    }
     out^ = nil
     dev, hr := create_device_impl(di8_from_a(this), rguid^)
+    dbg_log_hex2("IDirectInput8A::CreateDevice rguid=", rguid.Data1, " hr=", u32(hr))
     if DI_FAILED(hr) { return hr }
     out^ = &dev.iface_a
     return DI_OK
@@ -567,10 +582,17 @@ di8a_create_device :: proc "stdcall" (this: ^IDirectInput8A, rguid: REFGUID, out
 @(private)
 di8w_create_device :: proc "stdcall" (this: ^IDirectInput8W, rguid: REFGUID, out: ^^IDirectInputDevice8W, outer: ^IUnknown) -> HRESULT {
     context = runtime.default_context()
-    if rguid == nil || out == nil { return E_POINTER }
-    if outer != nil { return CLASS_E_NOAGGREGATION }
+    if rguid == nil || out == nil {
+        b.platform_debug_log("IDirectInput8W::CreateDevice -> E_POINTER")
+        return E_POINTER
+    }
+    if outer != nil {
+        b.platform_debug_log("IDirectInput8W::CreateDevice -> CLASS_E_NOAGGREGATION")
+        return CLASS_E_NOAGGREGATION
+    }
     out^ = nil
     dev, hr := create_device_impl(di8_from_w(this), rguid^)
+    dbg_log_hex2("IDirectInput8W::CreateDevice rguid=", rguid.Data1, " hr=", u32(hr))
     if DI_FAILED(hr) { return hr }
     out^ = &dev.iface_w
     return DI_OK
@@ -591,7 +613,7 @@ enum_dev_matches :: proc "contextless" (dwDevType, cls, typ: DWORD, kind: b.Devi
 @(private)
 di8a_enum_devices :: proc "stdcall" (this: ^IDirectInput8A, dwDevType: DWORD, cb: DIENUMDEVICESCALLBACKA, pvRef: LPVOID, dwFlags: DWORD) -> HRESULT {
     context = runtime.default_context()
-    b.platform_debug_log("EnumDevicesA called")
+    dbg_log_hex2("EnumDevicesA called devType=", dwDevType, " flags=", dwFlags)
     if cb == nil { return E_POINTER }
     candidates := [4]struct{ guid: GUID, kind: b.Device_Kind, model: b.Controller_Model, cls: DWORD, typ: DWORD }{
         {GUID_SysKeyboard, .Keyboard, .Unknown,    DI8DEVCLASS_KEYBOARD, DI8DEVTYPE_KEYBOARD},
@@ -612,7 +634,7 @@ di8a_enum_devices :: proc "stdcall" (this: ^IDirectInput8A, dwDevType: DWORD, cb
 @(private)
 di8w_enum_devices :: proc "stdcall" (this: ^IDirectInput8W, dwDevType: DWORD, cb: DIENUMDEVICESCALLBACKW, pvRef: LPVOID, dwFlags: DWORD) -> HRESULT {
     context = runtime.default_context()
-    b.platform_debug_log("EnumDevicesW called")
+    dbg_log_hex2("EnumDevicesW called devType=", dwDevType, " flags=", dwFlags)
     if cb == nil { return E_POINTER }
     candidates := [4]struct{ guid: GUID, kind: b.Device_Kind, model: b.Controller_Model, cls: DWORD, typ: DWORD }{
         {GUID_SysKeyboard, .Keyboard, .Unknown,    DI8DEVCLASS_KEYBOARD, DI8DEVTYPE_KEYBOARD},
@@ -632,7 +654,12 @@ di8w_enum_devices :: proc "stdcall" (this: ^IDirectInput8W, dwDevType: DWORD, cb
 
 @(private)
 di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
-    if rguid == nil { return E_POINTER }
+    context = runtime.default_context()
+    if rguid == nil {
+        b.platform_debug_log("IDirectInput8::GetDeviceStatus -> E_POINTER")
+        return E_POINTER
+    }
+    dbg_log_hex("IDirectInput8::GetDeviceStatus rguid=", rguid.Data1)
     g := rguid^
     if g == GUID_SysKeyboard || g == GUID_SysMouse || g == GUID_DualShock4 || g == GUID_DualSense {
         return DI_OK
@@ -647,6 +674,8 @@ di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
 
 @(private)
 di8_initialize :: proc "stdcall" (self: ^DirectInput8_Impl, ver: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    dbg_log_hex("IDirectInput8::Initialize ver=", ver)
     if ver != DIRECTINPUT_VERSION { return DIERR_OLDDIRECTINPUTVERSION }
     self.initialized = true
     self.version = ver
@@ -655,12 +684,12 @@ di8_initialize :: proc "stdcall" (self: ^DirectInput8_Impl, ver: DWORD) -> HRESU
 
 @(private) di8a_initialize :: proc "stdcall" (this: ^IDirectInput8A, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_a(this), ver) }
 @(private) di8w_initialize :: proc "stdcall" (this: ^IDirectInput8W, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_w(this), ver) }
-@(private) di8a_find_device :: proc "stdcall" (this: ^IDirectInput8A, cls: REFGUID, name: LPCSTR, out: ^GUID) -> HRESULT { return DIERR_OBJECTNOTFOUND }
-@(private) di8w_find_device :: proc "stdcall" (this: ^IDirectInput8W, cls: REFGUID, name: LPCWSTR, out: ^GUID) -> HRESULT { return DIERR_OBJECTNOTFOUND }
-@(private) di8a_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8A, u: LPCSTR, af: LPVOID, cb: LPVOID, ref: LPVOID, f: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) di8w_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8W, u: LPCWSTR, af: LPVOID, cb: LPVOID, ref: LPVOID, f: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) di8a_configure_devices :: proc "stdcall" (this: ^IDirectInput8A, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT { return E_NOTIMPL }
-@(private) di8w_configure_devices :: proc "stdcall" (this: ^IDirectInput8W, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT { return E_NOTIMPL }
+@(private) di8a_find_device :: proc "stdcall" (this: ^IDirectInput8A, cls: REFGUID, name: LPCSTR, out: ^GUID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8A::FindDevice called"); return DIERR_OBJECTNOTFOUND }
+@(private) di8w_find_device :: proc "stdcall" (this: ^IDirectInput8W, cls: REFGUID, name: LPCWSTR, out: ^GUID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8W::FindDevice called"); return DIERR_OBJECTNOTFOUND }
+@(private) di8a_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8A, u: LPCSTR, af: LPVOID, cb: LPVOID, ref: LPVOID, f: DWORD) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8A::EnumDevicesBySemantics called"); return E_NOTIMPL }
+@(private) di8w_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8W, u: LPCWSTR, af: LPVOID, cb: LPVOID, ref: LPVOID, f: DWORD) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8W::EnumDevicesBySemantics called"); return E_NOTIMPL }
+@(private) di8a_configure_devices :: proc "stdcall" (this: ^IDirectInput8A, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8A::ConfigureDevices called"); return E_NOTIMPL }
+@(private) di8w_configure_devices :: proc "stdcall" (this: ^IDirectInput8W, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8W::ConfigureDevices called"); return E_NOTIMPL }
 
 // ============================================================================
 // IDirectInputDevice8 shared helpers
