@@ -25,6 +25,7 @@ DEFAULT_SATURATION :: DWORD(10000)
 DirectInput8_Impl :: struct {
     iface_a:     IDirectInput8A,
     iface_w:     IDirectInput8W,
+    iface_jc:    IDirectInputJoyConfig8,
     ref_count:   i32,
     initialized: bool,
     version:     DWORD,
@@ -38,6 +39,11 @@ di8_from_a :: #force_inline proc "contextless" (p: ^IDirectInput8A) -> ^DirectIn
 @(private)
 di8_from_w :: #force_inline proc "contextless" (p: ^IDirectInput8W) -> ^DirectInput8_Impl {
     return cast(^DirectInput8_Impl)(uintptr(p) - offset_of(DirectInput8_Impl, iface_w))
+}
+
+@(private)
+di8_from_jc :: #force_inline proc "contextless" (p: ^IDirectInputJoyConfig8) -> ^DirectInput8_Impl {
+    return cast(^DirectInput8_Impl)(uintptr(p) - offset_of(DirectInput8_Impl, iface_jc))
 }
 
 @(private)
@@ -361,6 +367,29 @@ g_cf_vtbl := IClassFactory_VTable{
     LockServer     = cf_lock_server,
 }
 
+@(private)
+g_jc8_vtbl := IDirectInputJoyConfig8_VTable{
+    QueryInterface      = jc_query_interface,
+    AddRef              = jc_add_ref,
+    Release             = jc_release,
+    Acquire             = jc_acquire,
+    Unacquire           = jc_unacquire,
+    SetCooperativeLevel = jc_set_cooperative_level,
+    SendNotify          = jc_send_notify,
+    EnumTypes           = jc_enum_types,
+    GetTypeInfo         = jc_get_type_info,
+    SetTypeInfo         = jc_set_type_info,
+    DeleteType          = jc_delete_type,
+    GetConfig           = jc_get_config,
+    SetConfig           = jc_set_config,
+    DeleteConfig        = jc_delete_config,
+    GetUserValues       = jc_get_user_values,
+    SetUserValues       = jc_set_user_values,
+    AddNewHardware      = jc_add_new_hardware,
+    OpenTypeKey         = jc_open_type_key,
+    OpenAppStatusKey    = jc_open_app_status_key,
+}
+
 // ============================================================================
 // Object constructors & GUID resolution
 // ============================================================================
@@ -369,6 +398,7 @@ new_direct_input_8 :: proc(version: DWORD) -> ^DirectInput8_Impl {
     impl := new(DirectInput8_Impl)
     impl.iface_a.lpVtbl = &g_di8a_vtbl
     impl.iface_w.lpVtbl = &g_di8w_vtbl
+    impl.iface_jc.lpVtbl = &g_jc8_vtbl
     impl.ref_count = 1
     impl.initialized = true
     impl.version = version
@@ -536,6 +566,12 @@ di8_qi :: proc "stdcall" (self: ^DirectInput8_Impl, riid: REFIID, ppvOut: ^LPVOI
         dbg_log_hex("IDirectInput8::QueryInterface -> S_OK (W) riid=", riid.Data1)
         return S_OK
     }
+    if riid^ == IID_IDirectInputJoyConfig8 {
+        ppvOut^ = &self.iface_jc
+        sync.atomic_add(&self.ref_count, 1)
+        b.platform_debug_log("IDirectInput8::QueryInterface -> S_OK (JoyConfig8)")
+        return S_OK
+    }
     ppvOut^ = nil
     dbg_log_hex("IDirectInput8::QueryInterface -> E_NOINTERFACE riid=", riid.Data1)
     return E_NOINTERFACE
@@ -690,6 +726,190 @@ di8_initialize :: proc "stdcall" (self: ^DirectInput8_Impl, ver: DWORD) -> HRESU
 @(private) di8w_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8W, u: LPCWSTR, af: LPVOID, cb: LPVOID, ref: LPVOID, f: DWORD) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8W::EnumDevicesBySemantics called"); return E_NOTIMPL }
 @(private) di8a_configure_devices :: proc "stdcall" (this: ^IDirectInput8A, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8A::ConfigureDevices called"); return E_NOTIMPL }
 @(private) di8w_configure_devices :: proc "stdcall" (this: ^IDirectInput8W, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8W::ConfigureDevices called"); return E_NOTIMPL }
+
+// ============================================================================
+// IDirectInputJoyConfig8 implementation
+// ============================================================================
+
+@(private)
+jc_query_interface :: proc "stdcall" (this: ^IDirectInputJoyConfig8, riid: REFIID, ppvOut: ^LPVOID) -> HRESULT {
+    return di8_qi(di8_from_jc(this), riid, ppvOut)
+}
+
+@(private)
+jc_add_ref :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> DWORD {
+    return DWORD(sync.atomic_add(&di8_from_jc(this).ref_count, 1) + 1)
+}
+
+@(private)
+jc_release :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> DWORD {
+    context = runtime.default_context()
+    return di8_release(di8_from_jc(this))
+}
+
+@(private)
+jc_acquire :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::Acquire called")
+    return DI_OK
+}
+
+@(private)
+jc_unacquire :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::Unacquire called")
+    return DI_OK
+}
+
+@(private)
+jc_set_cooperative_level :: proc "stdcall" (this: ^IDirectInputJoyConfig8, hwnd: HWND, dwFlags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    dbg_log_hex("JoyConfig8::SetCooperativeLevel flags=", dwFlags)
+    return DI_OK
+}
+
+@(private)
+jc_send_notify :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::SendNotify called")
+    return DI_OK
+}
+
+@(private)
+jc_enum_types :: proc "stdcall" (this: ^IDirectInputJoyConfig8, cb: LPDIJOYTYPECALLBACK, pvRef: LPVOID) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::EnumTypes called")
+    if cb != nil {
+        name := [?]WCHAR{'V','I','D','_','0','5','4','C','&','P','I','D','_','0','9','C','C', 0}
+        _ = cb(&name[0], pvRef)
+    }
+    return DI_OK
+}
+
+@(private)
+jc_get_type_info :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, pjti: ^DIJOYTYPEINFO, dwFlags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    dbg_log_hex("JoyConfig8::GetTypeInfo flags=", dwFlags)
+    if pjti == nil || pjti.dwSize < size_of(DIJOYTYPEINFO_DX5) {
+        return DIERR_INVALIDPARAM
+    }
+    sz := pjti.dwSize
+    clear_sz := min(int(sz), size_of(DIJOYTYPEINFO))
+    mem.zero(pjti, clear_sz)
+    pjti.dwSize = sz
+    pjti.hws.dwFlags = JOY_HWS_ISGAMEPAD | JOY_HWS_HASZ | JOY_HWS_HASR | JOY_HWS_HASPOV
+    pjti.hws.dwNumButtons = 14
+    copy_utf16_name(pjti.wszDisplayName[:], "Sony DualShock 4 Wireless Controller")
+    if sz >= size_of(DIJOYTYPEINFO_DX6) {
+        copy_utf16_name(pjti.wszHardwareId[:], "HID\\VID_054C&PID_09CC")
+    }
+    return DI_OK
+}
+
+@(private)
+jc_set_type_info :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, pjti: ^DIJOYTYPEINFO, dwFlags: DWORD, pwszNewName: LPCWSTR) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::SetTypeInfo called")
+    return E_NOTIMPL
+}
+
+@(private)
+jc_delete_type :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::DeleteType called")
+    return E_NOTIMPL
+}
+
+@(private)
+jc_get_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc: ^DIJOYCONFIG, dwFlags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    dbg_log_hex2("JoyConfig8::GetConfig idJoy=", idJoy, " flags=", dwFlags)
+    if pjc == nil || pjc.dwSize < size_of(DIJOYCONFIG_DX5) {
+        b.platform_debug_log("JoyConfig8::GetConfig -> DIERR_INVALIDPARAM")
+        return DIERR_INVALIDPARAM
+    }
+    pads := b.platform_enumerate_gamepads(context.temp_allocator)
+    if int(idJoy) >= len(pads) {
+        b.platform_debug_log("JoyConfig8::GetConfig -> DIERR_NOMOREITEMS")
+        return DIERR_NOMOREITEMS
+    }
+    pad := pads[idJoy]
+    sz := pjc.dwSize
+    clear_sz := min(int(sz), size_of(DIJOYCONFIG))
+    mem.zero(pjc, clear_sz)
+    pjc.dwSize = sz
+    if pad.model == .DualShock4 {
+        pjc.guidInstance = GUID_DualShock4
+        copy_utf16_name(pjc.wszType[:], "VID_054C&PID_09CC")
+    } else {
+        pjc.guidInstance = GUID_DualSense
+        copy_utf16_name(pjc.wszType[:], "VID_054C&PID_0CE6")
+    }
+    pjc.hwc.hws.dwFlags = JOY_HWS_ISGAMEPAD | JOY_HWS_HASZ | JOY_HWS_HASR | JOY_HWS_HASPOV
+    pjc.hwc.hws.dwNumButtons = 14
+    pjc.hwc.dwUsageSettings = JOY_US_PRESENT
+    pjc.hwc.dwType = JOY_HW_CUSTOM
+    pjc.dwGain = 10000
+    copy_utf16_name(pjc.wszCallout[:], "")
+    b.platform_debug_log("JoyConfig8::GetConfig -> DI_OK")
+    return DI_OK
+}
+
+@(private)
+jc_set_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc: ^DIJOYCONFIG, dwFlags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    dbg_log_hex("JoyConfig8::SetConfig idJoy=", idJoy)
+    return DI_OK
+}
+
+@(private)
+jc_delete_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT) -> HRESULT {
+    context = runtime.default_context()
+    dbg_log_hex("JoyConfig8::DeleteConfig idJoy=", idJoy)
+    return E_NOTIMPL
+}
+
+@(private)
+jc_get_user_values :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pjuv: ^DIJOYUSERVALUES, dwFlags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::GetUserValues called")
+    if pjuv == nil || pjuv.dwSize < 4 {
+        return DIERR_INVALIDPARAM
+    }
+    sz := pjuv.dwSize
+    clear_sz := min(int(sz), size_of(DIJOYUSERVALUES))
+    mem.zero(pjuv, clear_sz)
+    pjuv.dwSize = sz
+    return DI_OK
+}
+
+@(private)
+jc_set_user_values :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pjuv: ^DIJOYUSERVALUES, dwFlags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::SetUserValues called")
+    return DI_OK
+}
+
+@(private)
+jc_add_new_hardware :: proc "stdcall" (this: ^IDirectInputJoyConfig8, hwnd: HWND, rguid: REFGUID) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::AddNewHardware called")
+    return E_NOTIMPL
+}
+
+@(private)
+jc_open_type_key :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, sam: DWORD, phkey: ^HANDLE) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::OpenTypeKey called")
+    return E_NOTIMPL
+}
+
+@(private)
+jc_open_app_status_key :: proc "stdcall" (this: ^IDirectInputJoyConfig8, phkey: ^HANDLE) -> HRESULT {
+    context = runtime.default_context()
+    b.platform_debug_log("JoyConfig8::OpenAppStatusKey called")
+    return E_NOTIMPL
+}
 
 // ============================================================================
 // IDirectInputDevice8 shared helpers

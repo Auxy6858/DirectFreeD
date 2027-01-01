@@ -188,3 +188,35 @@ IDirectInputEffect_VTable :: struct {
 IDirectInputEffect :: struct {
     lpVtbl: ^IDirectInputEffect_VTable,
 }
+
+// ----------------------------------------------------------------------------
+// IDirectInputJoyConfig8 (19 vtable slots: 0..18, from `dinputd.h`)
+// ----------------------------------------------------------------------------
+LPDIJOYTYPECALLBACK :: proc "stdcall" (pwszType: LPCWSTR, pvRef: LPVOID) -> BOOL
+
+IDirectInputJoyConfig8_VTable :: struct {
+    QueryInterface:      proc "stdcall" (this: ^IDirectInputJoyConfig8, riid: REFIID, ppvOut: ^LPVOID) -> HRESULT,                                    // 0
+    AddRef:              proc "stdcall" (this: ^IDirectInputJoyConfig8) -> DWORD,                                                                     // 1
+    Release:             proc "stdcall" (this: ^IDirectInputJoyConfig8) -> DWORD,                                                                     // 2
+    Acquire:             proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT,                                                                   // 3
+    Unacquire:           proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT,                                                                   // 4
+    SetCooperativeLevel: proc "stdcall" (this: ^IDirectInputJoyConfig8, hwnd: HWND, dwFlags: DWORD) -> HRESULT,                                       // 5
+    SendNotify:          proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT,                                                                   // 6
+    EnumTypes:           proc "stdcall" (this: ^IDirectInputJoyConfig8, cb: LPDIJOYTYPECALLBACK, pvRef: LPVOID) -> HRESULT,                           // 7
+    GetTypeInfo:         proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, pjti: ^DIJOYTYPEINFO, dwFlags: DWORD) -> HRESULT,          // 8
+    SetTypeInfo:         proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, pjti: ^DIJOYTYPEINFO, dwFlags: DWORD, pwszNewName: LPCWSTR) -> HRESULT, // 9
+    DeleteType:          proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR) -> HRESULT,                                                // 10
+    GetConfig:           proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc: ^DIJOYCONFIG, dwFlags: DWORD) -> HRESULT,                   // 11
+    SetConfig:           proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc: ^DIJOYCONFIG, dwFlags: DWORD) -> HRESULT,                   // 12
+    DeleteConfig:        proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT) -> HRESULT,                                                      // 13
+    GetUserValues:       proc "stdcall" (this: ^IDirectInputJoyConfig8, pjuv: ^DIJOYUSERVALUES, dwFlags: DWORD) -> HRESULT,                           // 14
+    SetUserValues:       proc "stdcall" (this: ^IDirectInputJoyConfig8, pjuv: ^DIJOYUSERVALUES, dwFlags: DWORD) -> HRESULT,                           // 15
+    AddNewHardware:      proc "stdcall" (this: ^IDirectInputJoyConfig8, hwnd: HWND, rguid: REFGUID) -> HRESULT,                                       // 16
+    OpenTypeKey:         proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, sam: DWORD, phkey: ^HANDLE) -> HRESULT,                    // 17
+    OpenAppStatusKey:    proc "stdcall" (this: ^IDirectInputJoyConfig8, phkey: ^HANDLE) -> HRESULT,                                                   // 18
+}
+
+IDirectInputJoyConfig8 :: struct {
+    lpVtbl: ^IDirectInputJoyConfig8_VTable,
+}
+

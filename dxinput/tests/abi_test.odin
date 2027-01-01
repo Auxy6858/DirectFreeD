@@ -858,3 +858,55 @@ test_xinput_ds4_usb_and_bluetooth :: proc(t: ^testing.T) {
     testing.expect_value(t, c1, di.UINT(0))
     testing.expect_value(t, c2, di.UINT(0))
 }
+
+@(test)
+test_joyconfig8_interface :: proc(t: ^testing.T) {
+    testing.expect_value(t, size_of(di.IDirectInputJoyConfig8_VTable), 19 * size_of(rawptr))
+    testing.expect_value(t, size_of(di.JOYPOS), 24)
+    testing.expect_value(t, size_of(di.JOYRANGE), 72)
+    testing.expect_value(t, size_of(di.JOYREGUSERVALUES), 100)
+    testing.expect_value(t, size_of(di.JOYREGHWSETTINGS), 8)
+    testing.expect_value(t, size_of(di.JOYREGHWVALUES), 92)
+    testing.expect_value(t, size_of(di.JOYREGHWCONFIG), 112)
+    testing.expect_value(t, size_of(di.DIJOYCONFIG_DX5), 1160)
+    testing.expect_value(t, size_of(di.DIJOYCONFIG), 1176)
+    testing.expect_value(t, size_of(di.DIJOYTYPEINFO_DX5), 1060)
+    testing.expect_value(t, size_of(di.DIJOYTYPEINFO_DX6), 1576)
+    testing.expect_value(t, size_of(di.DIJOYTYPEINFO), 2092)
+    testing.expect_value(t, size_of(di.DIJOYUSERVALUES), 1128)
+
+    iid_a := di.IID_IDirectInput8A
+    raw_di: di.LPVOID
+    testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid_a, &raw_di, nil), di.DI_OK)
+    di8 := cast(^di.IDirectInput8A)raw_di
+
+    iid_jc := di.IID_IDirectInputJoyConfig8
+    raw_jc: di.LPVOID
+    testing.expect_value(t, di8.lpVtbl.QueryInterface(di8, &iid_jc, &raw_jc), di.S_OK)
+    testing.expect(t, raw_jc != nil)
+    jc := cast(^di.IDirectInputJoyConfig8)raw_jc
+
+    testing.expect_value(t, jc.lpVtbl.Acquire(jc), di.DI_OK)
+
+    jti: di.DIJOYTYPEINFO
+    jti.dwSize = size_of(di.DIJOYTYPEINFO)
+    testing.expect_value(t, jc.lpVtbl.GetTypeInfo(jc, nil, &jti, di.DITC_DISPLAYNAME), di.DI_OK)
+    testing.expect_value(t, jti.dwSize, di.DWORD(size_of(di.DIJOYTYPEINFO)))
+    testing.expect_value(t, jti.hws.dwNumButtons, di.DWORD(14))
+
+    jc_cfg: di.DIJOYCONFIG
+    jc_cfg.dwSize = size_of(di.DIJOYCONFIG)
+    cfg_hr := jc.lpVtbl.GetConfig(jc, 0, &jc_cfg, di.DIJC_GUIDINSTANCE | di.DIJC_REGHWCONFIGTYPE)
+    // In headless CI without a DS4 attached, GetConfig returns DIERR_NOMOREITEMS.
+    testing.expect(t, cfg_hr == di.DI_OK || cfg_hr == di.DIERR_NOMOREITEMS)
+
+    juv: di.DIJOYUSERVALUES
+    juv.dwSize = size_of(di.DIJOYUSERVALUES)
+    testing.expect_value(t, jc.lpVtbl.GetUserValues(jc, &juv, 0), di.DI_OK)
+
+    testing.expect_value(t, jc.lpVtbl.Unacquire(jc), di.DI_OK)
+    testing.expect_value(t, jc.lpVtbl.Release(jc), di.DWORD(1))
+    testing.expect_value(t, di8.lpVtbl.Release(di8), di.DWORD(0))
+    testing.expect_value(t, di.DllCanUnloadNow(), di.S_OK)
+}
+

@@ -606,3 +606,132 @@ c_dfDIJoystick2 := DIDATAFORMAT{
     dwNumObjs  = 0,
     rgodf      = nil,
 }
+
+// ============================================================================
+// IDirectInputJoyConfig8 (`dinputd.h`) GUID, error codes, flags, and structs
+// ============================================================================
+
+DIERR_NOMOREITEMS :: HRESULT(-2147024637) // 0x80070103 (ERROR_NO_MORE_ITEMS)
+DIERR_NOTFOUND    :: DIERR_OBJECTNOTFOUND // 0x80070002 (ERROR_FILE_NOT_FOUND)
+
+IID_IDirectInputJoyConfig8 :: GUID{0xEB0D7DFA, 0x1990, 0x4F27, {0xB4, 0xD6, 0xED, 0xF2, 0xEE, 0xC4, 0xA4, 0x4C}}
+
+// Joystick config flags
+JOY_HW_CUSTOM      :: DWORD(1)
+JOY_HWS_HASZ       :: DWORD(0x00000001)
+JOY_HWS_HASPOV     :: DWORD(0x00000002)
+JOY_HWS_ISGAMEPAD  :: DWORD(0x00000020)
+JOY_HWS_HASR       :: DWORD(0x00080000)
+JOY_US_PRESENT     :: DWORD(0x00000002)
+
+DIJC_GUIDINSTANCE    :: DWORD(0x00000001)
+DIJC_REGHWCONFIGTYPE :: DWORD(0x00000002)
+DIJC_GAIN            :: DWORD(0x00000004)
+DIJC_CALLOUT         :: DWORD(0x00000008)
+DIJC_WDMGAMEPORT     :: DWORD(0x00000010)
+
+DITC_REGHWSETTINGS :: DWORD(0x00000001)
+DITC_CLSIDCONFIG   :: DWORD(0x00000002)
+DITC_DISPLAYNAME   :: DWORD(0x00000004)
+DITC_CALLOUT       :: DWORD(0x00000008)
+DITC_HARDWAREID    :: DWORD(0x00000010)
+DITC_FLAGS1        :: DWORD(0x00000020)
+DITC_FLAGS2        :: DWORD(0x00000040)
+DITC_MAPFILE       :: DWORD(0x00000080)
+
+JOYPOS :: struct {
+    dwX: DWORD,
+    dwY: DWORD,
+    dwZ: DWORD,
+    dwR: DWORD,
+    dwU: DWORD,
+    dwV: DWORD,
+}
+
+JOYRANGE :: struct {
+    jpMin:    JOYPOS,
+    jpMax:    JOYPOS,
+    jpCenter: JOYPOS,
+}
+
+JOYREGUSERVALUES :: struct {
+    dwTimeOut:  DWORD,
+    jrvRanges:  JOYRANGE,
+    jpDeadZone: JOYPOS,
+}
+
+JOYREGHWSETTINGS :: struct {
+    dwFlags:      DWORD,
+    dwNumButtons: DWORD,
+}
+
+JOYREGHWVALUES :: struct {
+    jrvHardware: JOYRANGE,
+    dwPOVValues: [4]DWORD,
+    dwCalFlags:  DWORD,
+}
+
+JOYREGHWCONFIG :: struct {
+    hws:             JOYREGHWSETTINGS,
+    dwUsageSettings: DWORD,
+    hwv:             JOYREGHWVALUES,
+    dwType:          DWORD,
+    dwReserved:      DWORD,
+}
+
+DIJOYCONFIG_DX5 :: struct {
+    dwSize:       DWORD,
+    guidInstance: GUID,
+    hwc:          JOYREGHWCONFIG,
+    dwGain:       DWORD,
+    wszType:      [256]WCHAR,
+    wszCallout:   [256]WCHAR,
+}
+
+DIJOYCONFIG :: struct {
+    dwSize:       DWORD,
+    guidInstance: GUID,
+    hwc:          JOYREGHWCONFIG,
+    dwGain:       DWORD,
+    wszType:      [256]WCHAR,
+    wszCallout:   [256]WCHAR,
+    guidGameport: GUID,
+}
+
+DIJOYTYPEINFO_DX5 :: struct {
+    dwSize:         DWORD,
+    hws:            JOYREGHWSETTINGS,
+    clsidConfig:    GUID,
+    wszDisplayName: [256]WCHAR,
+    wszCallout:     [260]WCHAR,
+}
+
+DIJOYTYPEINFO_DX6 :: struct {
+    dwSize:         DWORD,
+    hws:            JOYREGHWSETTINGS,
+    clsidConfig:    GUID,
+    wszDisplayName: [256]WCHAR,
+    wszCallout:     [260]WCHAR,
+    wszHardwareId:  [256]WCHAR,
+    dwFlags1:       DWORD,
+}
+
+DIJOYTYPEINFO :: struct {
+    dwSize:         DWORD,
+    hws:            JOYREGHWSETTINGS,
+    clsidConfig:    GUID,
+    wszDisplayName: [256]WCHAR,
+    wszCallout:     [260]WCHAR,
+    wszHardwareId:  [256]WCHAR,
+    dwFlags1:       DWORD,
+    dwFlags2:       DWORD,
+    wszMapFile:     [256]WCHAR,
+}
+
+DIJOYUSERVALUES :: struct {
+    dwSize:              DWORD,
+    ruv:                 JOYREGUSERVALUES,
+    wszGlobalDriver:     [256]WCHAR,
+    wszGameportEmulator: [256]WCHAR,
+}
+
