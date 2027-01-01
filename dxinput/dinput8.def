@@ -1,0 +1,19 @@
+LIBRARY dinput8
+EXPORTS
+    ; DirectInput 8
+    DirectInput8Create
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE
+
+    ; XInput 1.3 / 1.4 / 9.1.0
+    XInputGetState
+    XInputSetState
+    XInputGetCapabilities
+    XInputEnable
+    XInputGetBatteryInformation
+    XInputGetKeystroke
+    XInputGetDSoundAudioDeviceGuids
+    XInputGetAudioDeviceIds
+    XInputGetStateEx @100
