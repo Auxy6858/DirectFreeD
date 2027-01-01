@@ -1,5 +1,6 @@
 package dinput8_tests
 
+import "base:runtime"
 import "core:testing"
 import di "dinput8:dinput8"
 import b  "dinput8:backend"
@@ -99,8 +100,14 @@ test_directinput8_lifecycle_and_keyboard :: proc(t: ^testing.T) {
     ectx: Enum_Ctx
     hr = di8.lpVtbl.EnumDevices(di8, di.DI8DEVCLASS_ALL, enum_cb_a, &ectx, di.DIEDFL_ATTACHEDONLY)
     testing.expect_value(t, hr, di.DI_OK)
-    testing.expect_value(t, ectx.count, 4)
-    testing.expect(t, ectx.saw_kbd && ectx.saw_mouse && ectx.saw_ds4 && ectx.saw_ds5)
+    testing.expect_value(t, ectx.count, 2)
+    testing.expect(t, ectx.saw_kbd && ectx.saw_mouse && !ectx.saw_ds4 && !ectx.saw_ds5)
+
+    all_ctx: Enum_Ctx
+    hr = di8.lpVtbl.EnumDevices(di8, di.DI8DEVCLASS_ALL, enum_cb_a, &all_ctx, di.DIEDFL_ALLDEVICES)
+    testing.expect_value(t, hr, di.DI_OK)
+    testing.expect_value(t, all_ctx.count, 4)
+    testing.expect(t, all_ctx.saw_kbd && all_ctx.saw_mouse && all_ctx.saw_ds4 && all_ctx.saw_ds5)
 
     guid_kbd := di.GUID_SysKeyboard
     kbd: ^di.IDirectInputDevice8A
@@ -697,13 +704,15 @@ test_extended_props_objects_and_dieffect :: proc(t: ^testing.T) {
 
 @(test)
 test_dinput8_enum_joystick_and_hid_usages :: proc(t: ^testing.T) {
+    defer b.set_test_gamepad_enumerator(nil)
+
     iid := di.IID_IDirectInput8A
     raw: di.LPVOID
     testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid, &raw, nil), di.DI_OK)
     di8 := cast(^di.IDirectInput8A)raw
 
     Usage_Ctx :: struct {
-        count: int,
+        count:          int,
         ds4_usage_page: di.WORD,
         ds4_usage:      di.WORD,
     }
@@ -717,11 +726,47 @@ test_dinput8_enum_joystick_and_hid_usages :: proc(t: ^testing.T) {
         return di.DIENUM_CONTINUE
     }
 
+    guid_ds4 := di.GUID_DualShock4
+    guid_ds5 := di.GUID_DualSense
+
+    // No gamepads attached: DIEDFL_ATTACHEDONLY yields 0, GetDeviceStatus returns DI_NOTATTACHED.
+    b.set_test_gamepad_enumerator(nil)
+    empty_ctx: Usage_Ctx
+    testing.expect_value(t, di8.lpVtbl.EnumDevices(di8, di.DI8DEVTYPE_JOYSTICK, cb, &empty_ctx, di.DIEDFL_ATTACHEDONLY), di.DI_OK)
+    testing.expect_value(t, empty_ctx.count, 0)
+    testing.expect_value(t, di8.lpVtbl.GetDeviceStatus(di8, &guid_ds4), di.DI_NOTATTACHED)
+    testing.expect_value(t, di8.lpVtbl.GetDeviceStatus(di8, &guid_ds5), di.DI_NOTATTACHED)
+
+    // With DIEDFL_ALLDEVICES both Sony profiles are advertised.
+    all_ctx: Usage_Ctx
+    testing.expect_value(t, di8.lpVtbl.EnumDevices(di8, di.DI8DEVTYPE_JOYSTICK, cb, &all_ctx, di.DIEDFL_ALLDEVICES), di.DI_OK)
+    testing.expect_value(t, all_ctx.count, 2)
+    testing.expect_value(t, all_ctx.ds4_usage_page, di.WORD(1))
+    testing.expect_value(t, all_ctx.ds4_usage,      di.WORD(5))
+
+    // Mock one attached DS4: DIEDFL_ATTACHEDONLY yields 1, GetDeviceStatus matches.
+    enum_one_ds4 :: proc(allocator: runtime.Allocator) -> []b.Platform_Device_Desc {
+        out := make([]b.Platform_Device_Desc, 1, allocator)
+        out[0] = b.Platform_Device_Desc{
+            kind      = .Gamepad,
+            model     = .DualShock4,
+            vid       = b.SONY_VENDOR_ID,
+            pid       = b.DS4_PID_V2,
+            transport = .USB,
+            name      = "DualShock 4",
+            path      = "mock://ds4-0",
+        }
+        return out
+    }
+    b.set_test_gamepad_enumerator(enum_one_ds4)
+
     ctx: Usage_Ctx
     testing.expect_value(t, di8.lpVtbl.EnumDevices(di8, di.DI8DEVTYPE_JOYSTICK, cb, &ctx, di.DIEDFL_ATTACHEDONLY), di.DI_OK)
-    testing.expect_value(t, ctx.count, 2)
+    testing.expect_value(t, ctx.count, 1)
     testing.expect_value(t, ctx.ds4_usage_page, di.WORD(1))
     testing.expect_value(t, ctx.ds4_usage,      di.WORD(5))
+    testing.expect_value(t, di8.lpVtbl.GetDeviceStatus(di8, &guid_ds4), di.DI_OK)
+    testing.expect_value(t, di8.lpVtbl.GetDeviceStatus(di8, &guid_ds5), di.DI_NOTATTACHED)
 
     testing.expect_value(t, di8.lpVtbl.Release(di8), di.DWORD(0))
 }
@@ -908,5 +953,153 @@ test_joyconfig8_interface :: proc(t: ^testing.T) {
     testing.expect_value(t, jc.lpVtbl.Release(jc), di.DWORD(1))
     testing.expect_value(t, di8.lpVtbl.Release(di8), di.DWORD(0))
     testing.expect_value(t, di.DllCanUnloadNow(), di.S_OK)
+}
+
+@(test)
+test_effect_outlives_device :: proc(t: ^testing.T) {
+    iid := di.IID_IDirectInput8A
+    raw: di.LPVOID
+    testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid, &raw, nil), di.DI_OK)
+    di8 := cast(^di.IDirectInput8A)raw
+
+    guid_ds4 := di.GUID_DualShock4
+    pad: ^di.IDirectInputDevice8A
+    testing.expect_value(t, di8.lpVtbl.CreateDevice(di8, &guid_ds4, &pad, nil), di.DI_OK)
+
+    guid_cf := di.GUID_ConstantForce
+    eff: ^di.IDirectInputEffect
+    testing.expect_value(t, pad.lpVtbl.CreateEffect(pad, &guid_cf, nil, &eff, nil), di.DI_OK)
+    testing.expect(t, eff != nil)
+
+    // Release the device while the effect is still alive: device refcount must remain 1.
+    testing.expect_value(t, pad.lpVtbl.Release(pad), di.DWORD(1))
+    testing.expect_value(t, di.DllCanUnloadNow(), di.S_FALSE)
+
+    // Effect must still safely access its held device reference.
+    testing.expect_value(t, eff.lpVtbl.Start(eff, 1, 0), di.DI_OK)
+    testing.expect_value(t, eff.lpVtbl.Stop(eff), di.DI_OK)
+
+    // Releasing the effect frees the effect and releases the last device reference.
+    testing.expect_value(t, eff.lpVtbl.Release(eff), di.DWORD(0))
+    testing.expect_value(t, di8.lpVtbl.Release(di8), di.DWORD(0))
+    testing.expect_value(t, di.DllCanUnloadNow(), di.S_OK)
+}
+
+@(test)
+test_mouse_relative_vs_absolute_axes :: proc(t: ^testing.T) {
+    iid := di.IID_IDirectInput8A
+    raw: di.LPVOID
+    testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid, &raw, nil), di.DI_OK)
+    di8 := cast(^di.IDirectInput8A)raw
+
+    guid_mouse := di.GUID_SysMouse
+    mouse: ^di.IDirectInputDevice8A
+    testing.expect_value(t, di8.lpVtbl.CreateDevice(di8, &guid_mouse, &mouse, nil), di.DI_OK)
+    testing.expect_value(t, mouse.lpVtbl.Acquire(mouse), di.DI_OK)
+
+    // Relative mode (default for mouse): Poll() preserves delta, GetDeviceState() consumes and resets it.
+    di.inject_mouse_delta(mouse, 12, -7, 1)
+    testing.expect_value(t, mouse.lpVtbl.Poll(mouse), di.DI_OK)
+
+    ms: di.DIMOUSESTATE
+    testing.expect_value(t, mouse.lpVtbl.GetDeviceState(mouse, size_of(ms), &ms), di.DI_OK)
+    testing.expect_value(t, ms.lX, di.LONG(12))
+    testing.expect_value(t, ms.lY, di.LONG(-7))
+    testing.expect_value(t, ms.lZ, di.LONG(1))
+
+    // Second read with no new motion returns 0, 0, 0.
+    testing.expect_value(t, mouse.lpVtbl.GetDeviceState(mouse, size_of(ms), &ms), di.DI_OK)
+    testing.expect_value(t, ms.lX, di.LONG(0))
+    testing.expect_value(t, ms.lY, di.LONG(0))
+    testing.expect_value(t, ms.lZ, di.LONG(0))
+
+    // DIMOUSESTATE2 also resets in relative mode.
+    di.inject_mouse_delta(mouse, -5, 9, -2)
+    ms2: di.DIMOUSESTATE2
+    testing.expect_value(t, mouse.lpVtbl.GetDeviceState(mouse, size_of(ms2), &ms2), di.DI_OK)
+    testing.expect_value(t, ms2.lX, di.LONG(-5))
+    testing.expect_value(t, ms2.lY, di.LONG(9))
+    testing.expect_value(t, ms2.lZ, di.LONG(-2))
+    testing.expect_value(t, mouse.lpVtbl.GetDeviceState(mouse, size_of(ms2), &ms2), di.DI_OK)
+    testing.expect_value(t, ms2.lX, di.LONG(0))
+    testing.expect_value(t, ms2.lY, di.LONG(0))
+    testing.expect_value(t, ms2.lZ, di.LONG(0))
+
+    // Absolute mode remains cumulative across reads (must unacquire before SetProperty).
+    testing.expect_value(t, mouse.lpVtbl.Unacquire(mouse), di.DI_OK)
+    axis_prop := di.DIPROPDWORD{
+        diph   = {dwSize = size_of(di.DIPROPDWORD), dwHeaderSize = size_of(di.DIPROPHEADER), dwHow = di.DIPH_DEVICE},
+        dwData = di.DIPROPAXISMODE_ABS,
+    }
+    testing.expect_value(t, mouse.lpVtbl.SetProperty(mouse, di.DIPROP_AXISMODE, &axis_prop.diph), di.DI_OK)
+    testing.expect_value(t, mouse.lpVtbl.Acquire(mouse), di.DI_OK)
+    di.inject_mouse_delta(mouse, 3, 4, 0)
+    di.inject_mouse_delta(mouse, 2, -1, 0)
+    testing.expect_value(t, mouse.lpVtbl.GetDeviceState(mouse, size_of(ms), &ms), di.DI_OK)
+    testing.expect_value(t, ms.lX, di.LONG(5))
+    testing.expect_value(t, ms.lY, di.LONG(3))
+    testing.expect_value(t, mouse.lpVtbl.GetDeviceState(mouse, size_of(ms), &ms), di.DI_OK)
+    testing.expect_value(t, ms.lX, di.LONG(5))
+    testing.expect_value(t, ms.lY, di.LONG(3))
+
+    testing.expect_value(t, mouse.lpVtbl.Release(mouse), di.DWORD(0))
+    testing.expect_value(t, di8.lpVtbl.Release(di8), di.DWORD(0))
+    testing.expect_value(t, di.DllCanUnloadNow(), di.S_OK)
+}
+
+@(test)
+test_xinput_hotplug_unplug_and_slot_stability :: proc(t: ^testing.T) {
+    defer b.set_test_gamepad_enumerator(nil)
+    defer di.xinput_reset_for_tests()
+    di.xinput_reset_for_tests()
+
+    enum_two :: proc(allocator: runtime.Allocator) -> []b.Platform_Device_Desc {
+        out := make([]b.Platform_Device_Desc, 2, allocator)
+        out[0] = b.Platform_Device_Desc{kind = .Gamepad, model = .DualShock4, vid = b.SONY_VENDOR_ID, pid = b.DS4_PID_V2, transport = .USB, name = "DS4 A", path = "mock://ds4-A"}
+        out[1] = b.Platform_Device_Desc{kind = .Gamepad, model = .DualShock4, vid = b.SONY_VENDOR_ID, pid = b.DS4_PID_V2, transport = .USB, name = "DS4 B", path = "mock://ds4-B"}
+        return out
+    }
+    enum_only_b :: proc(allocator: runtime.Allocator) -> []b.Platform_Device_Desc {
+        out := make([]b.Platform_Device_Desc, 1, allocator)
+        out[0] = b.Platform_Device_Desc{kind = .Gamepad, model = .DualShock4, vid = b.SONY_VENDOR_ID, pid = b.DS4_PID_V2, transport = .USB, name = "DS4 B", path = "mock://ds4-B"}
+        return out
+    }
+    enum_c_and_b :: proc(allocator: runtime.Allocator) -> []b.Platform_Device_Desc {
+        out := make([]b.Platform_Device_Desc, 2, allocator)
+        out[0] = b.Platform_Device_Desc{kind = .Gamepad, model = .DualShock4, vid = b.SONY_VENDOR_ID, pid = b.DS4_PID_V2, transport = .USB, name = "DS4 C", path = "mock://ds4-C"}
+        out[1] = b.Platform_Device_Desc{kind = .Gamepad, model = .DualShock4, vid = b.SONY_VENDOR_ID, pid = b.DS4_PID_V2, transport = .USB, name = "DS4 B", path = "mock://ds4-B"}
+        return out
+    }
+
+    // 1. Two pads map deterministically to slots 0 and 1.
+    b.set_test_gamepad_enumerator(enum_two)
+    st: di.XINPUT_STATE
+    testing.expect_value(t, di.XInputGetState(0, &st), di.ERROR_SUCCESS)
+    testing.expect_value(t, di.XInputGetState(1, &st), di.ERROR_SUCCESS)
+    testing.expect_value(t, di.XInputGetState(2, &st), di.ERROR_DEVICE_NOT_CONNECTED)
+
+    // 2. Unplug pad A: slot 0 disconnects while pad B remains stable in slot 1.
+    b.set_test_gamepad_enumerator(enum_only_b)
+    di.xinput_force_refresh_for_tests()
+    testing.expect_value(t, di.XInputGetState(0, &st), di.ERROR_DEVICE_NOT_CONNECTED)
+    testing.expect_value(t, di.XInputGetState(1, &st), di.ERROR_SUCCESS)
+
+    // 3. Attach pad C at enumeration index 0: takes slot 0 without disturbing pad B in slot 1.
+    b.set_test_gamepad_enumerator(enum_c_and_b)
+    di.xinput_force_refresh_for_tests()
+    testing.expect_value(t, di.XInputGetState(0, &st), di.ERROR_SUCCESS)
+    testing.expect_value(t, di.XInputGetState(1, &st), di.ERROR_SUCCESS)
+
+    // 4. Periodic PROBE_INTERVAL reconciliation catches disconnect even when polling a connected slot.
+    b.set_test_gamepad_enumerator(nil)
+    disconnected := false
+    for _ in 0 ..< 130 {
+        if di.XInputGetState(1, &st) == di.ERROR_DEVICE_NOT_CONNECTED {
+            disconnected = true
+            break
+        }
+    }
+    testing.expect(t, disconnected)
+    testing.expect_value(t, di.XInputGetState(0, &st), di.ERROR_DEVICE_NOT_CONNECTED)
 }
 

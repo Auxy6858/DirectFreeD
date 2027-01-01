@@ -1,5 +1,7 @@
 package backend
 
+import "base:runtime"
+
 // Platform-independent raw OS input event model and device handle abstraction.
 // No SDL, no GLFW — implemented directly against Win32 RawInput/HID on Windows
 // and Linux evdev/hidraw on Linux.
@@ -45,3 +47,19 @@ Platform_Device_Desc :: struct {
 }
 
 Platform_Device_Handle :: rawptr
+
+Test_Gamepad_Enumerator :: proc(allocator: runtime.Allocator) -> []Platform_Device_Desc
+
+@(private)
+g_test_gamepad_enumerator: Test_Gamepad_Enumerator = nil
+
+set_test_gamepad_enumerator :: proc(fn: Test_Gamepad_Enumerator) {
+    g_test_gamepad_enumerator = fn
+}
+
+enumerate_gamepads :: proc(allocator := context.allocator) -> []Platform_Device_Desc {
+    if g_test_gamepad_enumerator != nil {
+        return g_test_gamepad_enumerator(allocator)
+    }
+    return platform_enumerate_gamepads(allocator)
+}

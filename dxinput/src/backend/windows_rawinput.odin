@@ -118,14 +118,15 @@ Win_Device_Handle :: struct {
     prev_mbuttons: [8]u8,
 
     // HID Gamepad (DualShock 4 / DualSense)
-    hid_file:   win.HANDLE,
-    can_write:  bool,
-    stop_event: win.HANDLE,
-    read_event: win.HANDLE,
-    thread:     win.HANDLE,
-    lock:       win.CRITICAL_SECTION,
-    ds_state:   DualShock_State,
-    ds_calib:   DS4_Calibration,
+    hid_file:     win.HANDLE,
+    can_write:    bool,
+    disconnected: bool,
+    stop_event:   win.HANDLE,
+    read_event:   win.HANDLE,
+    thread:       win.HANDLE,
+    lock:         win.CRITICAL_SECTION,
+    ds_state:     DualShock_State,
+    ds_calib:     DS4_Calibration,
 }
 
 @(private)
@@ -229,11 +230,16 @@ platform_debug_log :: proc(msg: string) {
     _ = win.WriteFile(file, &crlf[0], 2, &written, nil)
 }
 
+@(private)
+g_last_logged_hid_count: i32 = -1
+
 // Enumerate live DualShock 4 & DualSense HID gamepads via Win32 RawInput.
 platform_enumerate_gamepads :: proc(allocator := context.allocator) -> []Platform_Device_Desc {
     num_devices: win.UINT
     rc := win.GetRawInputDeviceList(nil, &num_devices, size_of(win.RAWINPUTDEVICELIST))
-    {
+    should_log := i32(num_devices) != g_last_logged_hid_count
+    if should_log {
+        g_last_logged_hid_count = i32(num_devices)
         buf: [128]u8
         pos := 0
         buf_append_str(buf[:], &pos, "GetRawInputDeviceList rc=")
@@ -268,7 +274,7 @@ platform_enumerate_gamepads :: proc(allocator := context.allocator) -> []Platfor
 
         vid := u16(info.hid.dwVendorId)
         pid := u16(info.hid.dwProductId)
-        {
+        if should_log {
             buf: [160]u8
             pos := 0
             buf_append_str(buf[:], &pos, "HID VID=0x")
@@ -291,7 +297,9 @@ platform_enumerate_gamepads :: proc(allocator := context.allocator) -> []Platfor
         // Filter strictly to Generic Desktop Joystick (0x04) / Gamepad (0x05) collections
         // so DS4 v2 audio/vendor HID interfaces are skipped.
         if info.hid.usUsagePage != 0x01 || (info.hid.usUsage != 0x04 && info.hid.usUsage != 0x05) {
-            platform_debug_log("  -> skipped non-gamepad HID collection")
+            if should_log {
+                platform_debug_log("  -> skipped non-gamepad HID collection")
+            }
             continue
         }
 
@@ -307,7 +315,9 @@ platform_enumerate_gamepads :: proc(allocator := context.allocator) -> []Platfor
         path := utf16_slice_to_utf8(wname, allocator)
         transport := DS4_Transport.Bluetooth if info.hid.dwVersionNumber == 0 else DS4_Transport.USB
         disp_name := "Sony DualShock 4 Wireless Controller" if model == .DualShock4 else "Sony DualSense Wireless Controller"
-        platform_debug_log("  -> matched DualShock/DualSense gamepad!")
+        if should_log {
+            platform_debug_log("  -> matched DualShock/DualSense gamepad!")
+        }
 
         append(&out, Platform_Device_Desc{
             kind      = .Gamepad,
@@ -335,6 +345,9 @@ hid_reader_thread :: proc "system" (param: rawptr) -> win.DWORD {
     handles := [2]win.HANDLE{h.stop_event, h.read_event}
 
     for {
+        if win.WaitForSingleObject(h.stop_event, 0) == win.WAIT_OBJECT_0 {
+            break
+        }
         win.ResetEvent(h.read_event)
         ov := win.OVERLAPPED{hEvent = h.read_event}
         bytes_read: win.DWORD
@@ -345,17 +358,28 @@ hid_reader_thread :: proc "system" (param: rawptr) -> win.DWORD {
             if err == win.ERROR_IO_PENDING {
                 wait_res := win.WaitForMultipleObjects(2, &handles[0], false, win.INFINITE)
                 if wait_res == win.WAIT_OBJECT_0 {
-                    win.CancelIoEx(h.hid_file, &ov)
+                    _ = win.CancelIoEx(h.hid_file, &ov)
+                    _ = win.GetOverlappedResult(h.hid_file, &ov, &bytes_read, true)
                     break
                 }
                 if wait_res != win.WAIT_OBJECT_0 + 1 {
+                    sync.atomic_store(&h.disconnected, true)
                     break
                 }
                 if !win.GetOverlappedResult(h.hid_file, &ov, &bytes_read, false) {
+                    if win.WaitForSingleObject(h.stop_event, 0) == win.WAIT_OBJECT_0 {
+                        break
+                    }
+                    gerr := win.GetLastError()
+                    if gerr == 1167 || gerr == 31 || gerr == 6 || gerr == 995 {
+                        sync.atomic_store(&h.disconnected, true)
+                        break
+                    }
                     continue
                 }
             } else {
                 // Device error or disconnected
+                sync.atomic_store(&h.disconnected, true)
                 break
             }
         }
@@ -491,8 +515,26 @@ platform_close_device :: proc(handle: Platform_Device_Handle) {
     h := cast(^Win_Device_Handle)handle
 
     if h.thread != nil {
-        win.SetEvent(h.stop_event)
-        win.WaitForSingleObject(h.thread, 1000)
+        if h.stop_event != nil {
+            win.SetEvent(h.stop_event)
+        }
+        if h.hid_file != win.INVALID_HANDLE_VALUE {
+            _ = win.CancelIoEx(h.hid_file, nil)
+        }
+        wait_res := win.WaitForSingleObject(h.thread, 1000)
+        for wait_res == win.WAIT_TIMEOUT {
+            if h.stop_event != nil {
+                win.SetEvent(h.stop_event)
+            }
+            if h.hid_file != win.INVALID_HANDLE_VALUE {
+                _ = win.CancelIoEx(h.hid_file, nil)
+            }
+            wait_res = win.WaitForSingleObject(h.thread, win.INFINITE)
+        }
+        if wait_res != win.WAIT_OBJECT_0 {
+            platform_debug_log("platform_close_device: reader thread wait failed; skipping teardown")
+            return
+        }
         win.CloseHandle(h.thread)
         h.thread = nil
     }
@@ -510,6 +552,13 @@ platform_close_device :: proc(handle: Platform_Device_Handle) {
         h.hid_file = win.INVALID_HANDLE_VALUE
     }
     free(h)
+}
+
+platform_is_device_connected :: proc(handle: Platform_Device_Handle) -> bool {
+    if handle == nil {
+        return false
+    }
+    return !sync.atomic_load(&(cast(^Win_Device_Handle)handle).disconnected)
 }
 
 platform_poll_keyboard :: proc(handle: Platform_Device_Handle, state: ^Raw_Keyboard_State, events: ^[dynamic]Raw_Event) {
@@ -540,6 +589,10 @@ platform_poll_mouse :: proc(handle: Platform_Device_Handle, state: ^Raw_Mouse_St
     if handle == nil || state == nil {
         return
     }
+    state.dx = 0
+    state.dy = 0
+    state.dz = 0
+
     h := cast(^Win_Device_Handle)handle
     ts := win_tick_ms()
 
@@ -548,8 +601,8 @@ platform_poll_mouse :: proc(handle: Platform_Device_Handle, state: ^Raw_Mouse_St
         if h.has_cursor {
             dx := pt.x - h.prev_cursor.x
             dy := pt.y - h.prev_cursor.y
-            state.dx += dx
-            state.dy += dy
+            state.dx = dx
+            state.dy = dy
             if events != nil {
                 if dx != 0 { append(events, Raw_Event{offset = 0, data = u32(dx), timestamp = ts}) }
                 if dy != 0 { append(events, Raw_Event{offset = 4, data = u32(dy), timestamp = ts}) }

@@ -422,7 +422,7 @@ resolve_device_guid :: proc(guid: GUID) -> (kind: b.Device_Kind, model: b.Contro
         return .Mouse, .Unknown, 0, 0, "", true
     } else if guid == GUID_DualShock4 {
         // Prefer live hardware path if attached on Windows.
-        pads := b.platform_enumerate_gamepads(context.temp_allocator)
+        pads := b.enumerate_gamepads(context.temp_allocator)
         for p in pads {
             if p.model == .DualShock4 {
                 return .Gamepad, .DualShock4, p.vid, p.pid, strings.clone(p.path), true
@@ -430,7 +430,7 @@ resolve_device_guid :: proc(guid: GUID) -> (kind: b.Device_Kind, model: b.Contro
         }
         return .Gamepad, .DualShock4, b.SONY_VENDOR_ID, b.DS4_PID_V2, "", true
     } else if guid == GUID_DualSense {
-        pads := b.platform_enumerate_gamepads(context.temp_allocator)
+        pads := b.enumerate_gamepads(context.temp_allocator)
         for p in pads {
             if p.model == .DualSense {
                 return .Gamepad, .DualSense, p.vid, p.pid, strings.clone(p.path), true
@@ -651,17 +651,43 @@ di8a_enum_devices :: proc "stdcall" (this: ^IDirectInput8A, dwDevType: DWORD, cb
     context = runtime.default_context()
     dbg_log_hex2("EnumDevicesA called devType=", dwDevType, " flags=", dwFlags)
     if cb == nil { return E_POINTER }
-    candidates := [4]struct{ guid: GUID, kind: b.Device_Kind, model: b.Controller_Model, cls: DWORD, typ: DWORD }{
-        {GUID_SysKeyboard, .Keyboard, .Unknown,    DI8DEVCLASS_KEYBOARD, DI8DEVTYPE_KEYBOARD},
-        {GUID_SysMouse,    .Mouse,    .Unknown,    DI8DEVCLASS_POINTER,  DI8DEVTYPE_MOUSE},
-        {GUID_DualShock4,  .Gamepad,  .DualShock4, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD},
-        {GUID_DualSense,   .Gamepad,  .DualSense,  DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD},
+
+    attached_only := (dwFlags & DIEDFL_ATTACHEDONLY) != 0
+    ff_only := (dwFlags & DIEDFL_FORCEFEEDBACK) != 0
+
+    if !ff_only {
+        sys_candidates := [2]struct{ guid: GUID, kind: b.Device_Kind, cls: DWORD, typ: DWORD }{
+            {GUID_SysKeyboard, .Keyboard, DI8DEVCLASS_KEYBOARD, DI8DEVTYPE_KEYBOARD},
+            {GUID_SysMouse,    .Mouse,    DI8DEVCLASS_POINTER,  DI8DEVTYPE_MOUSE},
+        }
+        for c in sys_candidates {
+            if enum_dev_matches(dwDevType, c.cls, c.typ, c.kind) {
+                inst: DIDEVICEINSTANCEA
+                fill_device_instance_a(c.guid, c.kind, .Unknown, &inst)
+                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+            }
+        }
     }
-    for c in candidates {
-        if enum_dev_matches(dwDevType, c.cls, c.typ, c.kind) {
-            inst: DIDEVICEINSTANCEA
-            fill_device_instance_a(c.guid, c.kind, c.model, &inst)
-            if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+
+    if enum_dev_matches(dwDevType, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD, .Gamepad) {
+        if attached_only {
+            pads := b.enumerate_gamepads(context.temp_allocator)
+            for p in pads {
+                guid := GUID_DualShock4 if p.model == .DualShock4 else GUID_DualSense
+                inst: DIDEVICEINSTANCEA
+                fill_device_instance_a(guid, .Gamepad, p.model, &inst)
+                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+            }
+        } else {
+            pad_candidates := [2]struct{ guid: GUID, model: b.Controller_Model }{
+                {GUID_DualShock4, .DualShock4},
+                {GUID_DualSense,  .DualSense},
+            }
+            for c in pad_candidates {
+                inst: DIDEVICEINSTANCEA
+                fill_device_instance_a(c.guid, .Gamepad, c.model, &inst)
+                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+            }
         }
     }
     return DI_OK
@@ -672,17 +698,43 @@ di8w_enum_devices :: proc "stdcall" (this: ^IDirectInput8W, dwDevType: DWORD, cb
     context = runtime.default_context()
     dbg_log_hex2("EnumDevicesW called devType=", dwDevType, " flags=", dwFlags)
     if cb == nil { return E_POINTER }
-    candidates := [4]struct{ guid: GUID, kind: b.Device_Kind, model: b.Controller_Model, cls: DWORD, typ: DWORD }{
-        {GUID_SysKeyboard, .Keyboard, .Unknown,    DI8DEVCLASS_KEYBOARD, DI8DEVTYPE_KEYBOARD},
-        {GUID_SysMouse,    .Mouse,    .Unknown,    DI8DEVCLASS_POINTER,  DI8DEVTYPE_MOUSE},
-        {GUID_DualShock4,  .Gamepad,  .DualShock4, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD},
-        {GUID_DualSense,   .Gamepad,  .DualSense,  DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD},
+
+    attached_only := (dwFlags & DIEDFL_ATTACHEDONLY) != 0
+    ff_only := (dwFlags & DIEDFL_FORCEFEEDBACK) != 0
+
+    if !ff_only {
+        sys_candidates := [2]struct{ guid: GUID, kind: b.Device_Kind, cls: DWORD, typ: DWORD }{
+            {GUID_SysKeyboard, .Keyboard, DI8DEVCLASS_KEYBOARD, DI8DEVTYPE_KEYBOARD},
+            {GUID_SysMouse,    .Mouse,    DI8DEVCLASS_POINTER,  DI8DEVTYPE_MOUSE},
+        }
+        for c in sys_candidates {
+            if enum_dev_matches(dwDevType, c.cls, c.typ, c.kind) {
+                inst: DIDEVICEINSTANCEW
+                fill_device_instance_w(c.guid, c.kind, .Unknown, &inst)
+                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+            }
+        }
     }
-    for c in candidates {
-        if enum_dev_matches(dwDevType, c.cls, c.typ, c.kind) {
-            inst: DIDEVICEINSTANCEW
-            fill_device_instance_w(c.guid, c.kind, c.model, &inst)
-            if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+
+    if enum_dev_matches(dwDevType, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD, .Gamepad) {
+        if attached_only {
+            pads := b.enumerate_gamepads(context.temp_allocator)
+            for p in pads {
+                guid := GUID_DualShock4 if p.model == .DualShock4 else GUID_DualSense
+                inst: DIDEVICEINSTANCEW
+                fill_device_instance_w(guid, .Gamepad, p.model, &inst)
+                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+            }
+        } else {
+            pad_candidates := [2]struct{ guid: GUID, model: b.Controller_Model }{
+                {GUID_DualShock4, .DualShock4},
+                {GUID_DualSense,  .DualSense},
+            }
+            for c in pad_candidates {
+                inst: DIDEVICEINSTANCEW
+                fill_device_instance_w(c.guid, .Gamepad, c.model, &inst)
+                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+            }
         }
     }
     return DI_OK
@@ -697,8 +749,26 @@ di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
     }
     dbg_log_hex("IDirectInput8::GetDeviceStatus rguid=", rguid.Data1)
     g := rguid^
-    if g == GUID_SysKeyboard || g == GUID_SysMouse || g == GUID_DualShock4 || g == GUID_DualSense {
+    if g == GUID_SysKeyboard || g == GUID_SysMouse {
         return DI_OK
+    }
+    if g == GUID_DualShock4 {
+        pads := b.enumerate_gamepads(context.temp_allocator)
+        for p in pads {
+            if p.model == .DualShock4 {
+                return DI_OK
+            }
+        }
+        return DI_NOTATTACHED
+    }
+    if g == GUID_DualSense {
+        pads := b.enumerate_gamepads(context.temp_allocator)
+        for p in pads {
+            if p.model == .DualSense {
+                return DI_OK
+            }
+        }
+        return DI_NOTATTACHED
     }
     return DI_NOTATTACHED
 }
@@ -828,7 +898,7 @@ jc_get_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc
         b.platform_debug_log("JoyConfig8::GetConfig -> DIERR_INVALIDPARAM")
         return DIERR_INVALIDPARAM
     }
-    pads := b.platform_enumerate_gamepads(context.temp_allocator)
+    pads := b.enumerate_gamepads(context.temp_allocator)
     if int(idJoy) >= len(pads) {
         b.platform_debug_log("JoyConfig8::GetConfig -> DIERR_NOMOREITEMS")
         return DIERR_NOMOREITEMS
@@ -995,7 +1065,12 @@ dev8_poll :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
     case .Keyboard:
         b.platform_poll_keyboard(self.plat_handle, &self.kbd_state, &tmp_ev if self.buffer_size > 0 else nil)
     case .Mouse:
-        b.platform_poll_mouse(self.plat_handle, &self.mouse_state, &tmp_ev if self.buffer_size > 0 else nil)
+        delta: b.Raw_Mouse_State
+        b.platform_poll_mouse(self.plat_handle, &delta, &tmp_ev if self.buffer_size > 0 else nil)
+        self.mouse_state.dx += delta.dx
+        self.mouse_state.dy += delta.dy
+        self.mouse_state.dz += delta.dz
+        self.mouse_state.buttons = delta.buttons
     case .Gamepad:
         b.platform_poll_gamepad(self.plat_handle, &self.ds_state)
     case .Unknown:
@@ -1180,6 +1255,11 @@ dev8_get_state :: proc(self: ^DirectInputDevice8_Impl, cbData: DWORD, lpvData: L
             ms2 := DIMOUSESTATE2{lX = self.mouse_state.dx, lY = self.mouse_state.dy, lZ = self.mouse_state.dz}
             copy(ms2.rgbButtons[:], self.mouse_state.buttons[:8])
             write_custom_mouse_state(&self.data_format, &ms2, dst)
+            if self.axis_mode == DIPROPAXISMODE_REL {
+                self.mouse_state.dx = 0
+                self.mouse_state.dy = 0
+                self.mouse_state.dz = 0
+            }
             return DI_OK
         case .Gamepad:
             js2: DIJOYSTATE2
@@ -1202,11 +1282,21 @@ dev8_get_state :: proc(self: ^DirectInputDevice8_Impl, cbData: DWORD, lpvData: L
             ms := cast(^DIMOUSESTATE)lpvData
             ms.lX, ms.lY, ms.lZ = self.mouse_state.dx, self.mouse_state.dy, self.mouse_state.dz
             copy(ms.rgbButtons[:], self.mouse_state.buttons[:4])
+            if self.axis_mode == DIPROPAXISMODE_REL {
+                self.mouse_state.dx = 0
+                self.mouse_state.dy = 0
+                self.mouse_state.dz = 0
+            }
             return DI_OK
         } else if cbData == size_of(DIMOUSESTATE2) {
             ms2 := cast(^DIMOUSESTATE2)lpvData
             ms2.lX, ms2.lY, ms2.lZ = self.mouse_state.dx, self.mouse_state.dy, self.mouse_state.dz
             copy(ms2.rgbButtons[:], self.mouse_state.buttons[:8])
+            if self.axis_mode == DIPROPAXISMODE_REL {
+                self.mouse_state.dx = 0
+                self.mouse_state.dy = 0
+                self.mouse_state.dz = 0
+            }
             return DI_OK
         }
         return DIERR_INVALIDPARAM
@@ -1526,6 +1616,7 @@ dev8_create_effect :: proc(self: ^DirectInputDevice8_Impl, rguid: REFGUID, param
     if params != nil {
         apply_effect_params(eff, params, 0)
     }
+    sync.atomic_add(&self.ref_count, 1)
     sync.atomic_add(&g_live_objects, 1)
     ppdeff^ = &eff.iface
     return DI_OK
@@ -1671,8 +1762,12 @@ push_ds4_rumble_to_hid :: proc(dev: ^DirectInputDevice8_Impl) {
     s := cast(^DirectInputEffect_Impl)this
     rem := sync.atomic_sub(&s.ref_count, 1) - 1
     if rem <= 0 {
+        dev := s.device
         free(s)
         sync.atomic_sub(&g_live_objects, 1)
+        if dev != nil {
+            dev8_release(dev)
+        }
         return 0
     }
     return DWORD(rem)
@@ -1766,4 +1861,14 @@ get_last_ds4_output_report :: proc(dev: ^IDirectInputDevice8A) -> []u8 {
         return self.last_ds4_bt_out[:]
     }
     return nil
+}
+
+inject_mouse_delta :: proc(dev: ^IDirectInputDevice8A, dx, dy, dz: LONG) {
+    self := dev8_from_a(dev)
+    if self.kind != .Mouse {
+        return
+    }
+    self.mouse_state.dx += dx
+    self.mouse_state.dy += dy
+    self.mouse_state.dz += dz
 }

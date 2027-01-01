@@ -142,6 +142,9 @@ poll_mouse :: proc(dev: ^Linux_Evdev_Device, state: ^Raw_Mouse_State, events: ^[
     if dev == nil || dev.fd < 0 {
         return
     }
+    state.dx = 0
+    state.dy = 0
+    state.dz = 0
     buf: [32]Input_Event
     for {
         n, err := linux.read(dev.fd, ([^]u8)(&buf[0])[:size_of(buf)])
@@ -265,6 +268,10 @@ platform_write_hid_output :: proc(handle: Platform_Device_Handle, data: []u8) ->
 
 platform_is_window_foreground :: proc(hwnd: rawptr) -> bool {
     return true
+}
+
+platform_is_device_connected :: proc(handle: Platform_Device_Handle) -> bool {
+    return handle != nil
 }
 
 platform_debug_log :: proc(msg: string) {}

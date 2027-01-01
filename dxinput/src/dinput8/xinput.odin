@@ -180,6 +180,7 @@ ds_state_to_xinput_gamepad :: proc "contextless" (st: ^b.DualShock_State, includ
 @(private)
 XInput_Slot :: struct {
     connected:       bool,
+    synthetic:       bool,
     model:           b.Controller_Model,
     transport:       b.DS4_Transport,
     path:            string,
@@ -211,10 +212,49 @@ g_logged_get_caps: bool = false
 PROBE_INTERVAL :: u32(120)
 
 @(private)
+xinput_clear_slot_locked :: proc(slot: ^XInput_Slot) {
+    if slot.plat_handle != nil {
+        b.platform_close_device(slot.plat_handle)
+        slot.plat_handle = nil
+    }
+    if len(slot.path) > 0 {
+        delete(slot.path)
+        slot.path = ""
+    }
+    slot.connected = false
+    slot.synthetic = false
+    slot.model     = .Unknown
+    slot.transport = .USB
+    slot.state     = {}
+    slot.out_len   = 0
+}
+
+@(private)
 xinput_refresh_devices_locked :: proc() {
-    pads := b.platform_enumerate_gamepads(context.temp_allocator)
-    for &p in pads {
-        // Check if this path is already mapped to a slot.
+    pads := b.enumerate_gamepads(context.temp_allocator)
+
+    // 1. Remove any non-synthetic slots whose HID path disappeared or disconnected.
+    for i in 0 ..< XUSER_MAX_COUNT {
+        slot := &g_xinput_slots[i]
+        if !slot.connected || slot.synthetic {
+            continue
+        }
+        still_present := false
+        for &p in pads {
+            if p.path == slot.path {
+                still_present = true
+                break
+            }
+        }
+        handle_ok := slot.plat_handle == nil || b.platform_is_device_connected(slot.plat_handle)
+        if !still_present || !handle_ok {
+            xinput_clear_slot_locked(slot)
+        }
+    }
+
+    // 2. Assign newly discovered pads using stable enumeration-index mapping first,
+    //    falling back to the first empty slot if the preferred slot is already taken.
+    for &p, pad_idx in pads {
         already_mapped := false
         for i in 0 ..< XUSER_MAX_COUNT {
             if g_xinput_slots[i].connected && g_xinput_slots[i].path == p.path {
@@ -226,37 +266,51 @@ xinput_refresh_devices_locked :: proc() {
             continue
         }
 
-        // Assign to the first empty slot.
-        for i in 0 ..< XUSER_MAX_COUNT {
-            if !g_xinput_slots[i].connected {
-                handle := b.platform_open_device(.Gamepad, p.model, p.path)
-                slot := &g_xinput_slots[i]
-                slot.connected   = true
-                slot.model       = p.model
-                slot.transport   = p.transport
-                slot.path        = strings.clone(p.path)
-                slot.plat_handle = handle
-                slot.state       = b.DualShock_State{
-                    model     = p.model,
-                    transport = p.transport,
-                    left_x    = 128,
-                    left_y    = 128,
-                    right_x   = 128,
-                    right_y   = 128,
-                    dpad_hat  = 8,
+        target := -1
+        if pad_idx < XUSER_MAX_COUNT && !g_xinput_slots[pad_idx].connected {
+            target = pad_idx
+        } else {
+            for i in 0 ..< XUSER_MAX_COUNT {
+                if !g_xinput_slots[i].connected {
+                    target = i
+                    break
                 }
-                slot.packet_num += 1
-                break
             }
         }
+        if target < 0 {
+            continue
+        }
+
+        handle := b.platform_open_device(.Gamepad, p.model, p.path)
+        slot := &g_xinput_slots[target]
+        slot.connected   = true
+        slot.synthetic   = false
+        slot.model       = p.model
+        slot.transport   = p.transport
+        slot.path        = strings.clone(p.path)
+        slot.plat_handle = handle
+        slot.state       = b.DualShock_State{
+            model     = p.model,
+            transport = p.transport,
+            left_x    = 128,
+            left_y    = 128,
+            right_x   = 128,
+            right_y   = 128,
+            dpad_hat  = 8,
+        }
+        slot.packet_num += 1
     }
     g_xinput_probed_once = true
 }
 
 @(private)
 xinput_maybe_probe_locked :: proc(slot_idx: DWORD) {
-    if g_xinput_slots[slot_idx].connected {
-        return
+    if slot_idx < XUSER_MAX_COUNT {
+        slot := &g_xinput_slots[slot_idx]
+        if slot.connected && !slot.synthetic && slot.plat_handle != nil && !b.platform_is_device_connected(slot.plat_handle) {
+            xinput_refresh_devices_locked()
+            return
+        }
     }
     g_xinput_probe_counter += 1
     if !g_xinput_probed_once || (g_xinput_probe_counter % PROBE_INTERVAL) == 0 {
@@ -268,21 +322,13 @@ xinput_shutdown :: proc() {
     sync.mutex_lock(&g_xinput_mutex)
     defer sync.mutex_unlock(&g_xinput_mutex)
     for i in 0 ..< XUSER_MAX_COUNT {
-        slot := &g_xinput_slots[i]
-        if slot.plat_handle != nil {
-            b.platform_close_device(slot.plat_handle)
-            slot.plat_handle = nil
-        }
-        if len(slot.path) > 0 {
-            delete(slot.path)
-            slot.path = ""
-        }
-        slot.connected = false
-        slot.out_len = 0
+        xinput_clear_slot_locked(&g_xinput_slots[i])
     }
     g_xinput_probed_once = false
     g_xinput_probe_counter = 0
     g_xinput_enabled = true
+    g_logged_get_state = false
+    g_logged_get_caps = false
 }
 
 // ============================================================================
@@ -558,6 +604,7 @@ xinput_inject_ds4_report :: proc(user_index: DWORD, report: []u8) -> bool {
         return false
     }
     slot.connected  = true
+    slot.synthetic  = true
     slot.model      = .DualShock4
     slot.transport  = parsed.transport
     slot.state      = parsed
@@ -585,6 +632,14 @@ xinput_get_last_output_report :: proc(user_index: DWORD) -> []u8 {
     return nil
 }
 
+xinput_force_refresh_for_tests :: proc() {
+    context = runtime.default_context()
+    sync.mutex_lock(&g_xinput_mutex)
+    defer sync.mutex_unlock(&g_xinput_mutex)
+    xinput_refresh_devices_locked()
+}
+
 xinput_reset_for_tests :: proc() {
+    context = runtime.default_context()
     xinput_shutdown()
 }
