@@ -1501,32 +1501,42 @@ dev8_poll :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
     return dev8_poll_locked(self)
 }
 
+DIDEVCAPS_DX3_SIZE               :: DWORD(24)
+DIDEVICEINSTANCE_DX3A_SIZE       :: DWORD(560)
+DIDEVICEINSTANCE_DX3W_SIZE       :: DWORD(1080)
+DIDEVICEOBJECTINSTANCE_DX3A_SIZE :: DWORD(292)
+DIDEVICEOBJECTINSTANCE_DX3W_SIZE :: DWORD(552)
+
 @(private)
 dev8_get_caps :: proc "stdcall" (self: ^DirectInputDevice8_Impl, caps: ^DIDEVCAPS) -> HRESULT {
-    if caps == nil || caps.dwSize < size_of(DIDEVCAPS) { return DIERR_INVALIDPARAM }
+    context = runtime.default_context()
+    if caps == nil || (caps.dwSize != DIDEVCAPS_DX3_SIZE && caps.dwSize != size_of(DIDEVCAPS)) {
+        return DIERR_INVALIDPARAM
+    }
     sz := caps.dwSize
-    caps^ = {}
-    caps.dwSize = sz
-    caps.dwFlags = DIDC_ATTACHED
+    tmp: DIDEVCAPS
+    tmp.dwSize = sz
+    tmp.dwFlags = DIDC_ATTACHED
     switch self.kind {
     case .Keyboard:
-        caps.dwDevType = DI8DEVTYPE_KEYBOARD | (DI8DEVTYPEKEYBOARD_PCENH << 8)
-        caps.dwButtons = u32(len(g_kbd_enum_diks))
+        tmp.dwDevType = DI8DEVTYPE_KEYBOARD | (DI8DEVTYPEKEYBOARD_PCENH << 8)
+        tmp.dwButtons = u32(len(g_kbd_enum_diks))
     case .Mouse:
-        caps.dwDevType = DI8DEVTYPE_MOUSE | (DI8DEVTYPEMOUSE_TRADITIONAL << 8)
-        caps.dwAxes = 3
-        caps.dwButtons = 8
+        tmp.dwDevType = DI8DEVTYPE_MOUSE | (DI8DEVTYPEMOUSE_TRADITIONAL << 8)
+        tmp.dwAxes = 3
+        tmp.dwButtons = 8
     case .Gamepad:
-        caps.dwDevType = DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
+        tmp.dwDevType = DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
         if self.has_ff {
-            caps.dwFlags |= DIDC_FORCEFEEDBACK | DIDC_FFATTACK | DIDC_FFFADE | DIDC_SATURATION | DIDC_POSNEGCOEFFICIENTS | DIDC_POSNEGSATURATION | DIDC_DEADBAND | DIDC_STARTDELAY
+            tmp.dwFlags |= DIDC_FORCEFEEDBACK | DIDC_FFATTACK | DIDC_FFFADE | DIDC_SATURATION | DIDC_POSNEGCOEFFICIENTS | DIDC_POSNEGSATURATION | DIDC_DEADBAND | DIDC_STARTDELAY
         }
-        caps.dwAxes = self.num_axes if self.num_axes > 0 else 6
-        caps.dwButtons = self.num_buttons if self.num_buttons > 0 else 14
-        caps.dwPOVs = self.num_povs if self.num_povs > 0 else 1
+        tmp.dwAxes = self.num_axes if self.num_axes > 0 else 6
+        tmp.dwButtons = self.num_buttons if self.num_buttons > 0 else 14
+        tmp.dwPOVs = self.num_povs if self.num_povs > 0 else 1
     case .Unknown:
-        caps.dwDevType = DI8DEVTYPE_DEVICE
+        tmp.dwDevType = DI8DEVTYPE_DEVICE
     }
+    mem.copy(caps, &tmp, int(sz))
     return DI_OK
 }
 
@@ -2247,8 +2257,32 @@ dev8_send_ff_command :: proc(self: ^DirectInputDevice8_Impl, fl: DWORD) -> HRESU
 @(private) dev8a_set_data_format :: proc "stdcall" (this: ^IDirectInputDevice8A, df: ^DIDATAFORMAT) -> HRESULT { context = runtime.default_context(); return dev8_set_data_format(dev8_from_a(this), df) }
 @(private) dev8a_set_event_notification :: proc "stdcall" (this: ^IDirectInputDevice8A, h: HANDLE) -> HRESULT { context = runtime.default_context(); return dev8_set_event_notification(dev8_from_a(this), h) }
 @(private) dev8a_set_cooperative_level :: proc "stdcall" (this: ^IDirectInputDevice8A, hw: HWND, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_set_coop_level(dev8_from_a(this), hw, fl) }
-@(private) dev8a_get_object_info :: proc "stdcall" (this: ^IDirectInputDevice8A, o: ^DIDEVICEOBJECTINSTANCEA, obj: DWORD, how: DWORD) -> HRESULT { return dev8_get_object_info_a(dev8_from_a(this), o, obj, how) }
-@(private) dev8a_get_device_info :: proc "stdcall" (this: ^IDirectInputDevice8A, d: ^DIDEVICEINSTANCEA) -> HRESULT { if d == nil || d.dwSize < size_of(DIDEVICEINSTANCEA) { return DIERR_INVALIDPARAM }; s := dev8_from_a(this); fill_device_instance_a(s.guid, s.kind, s.ds_model, d); return DI_OK }
+@(private) dev8a_get_object_info :: proc "stdcall" (this: ^IDirectInputDevice8A, o: ^DIDEVICEOBJECTINSTANCEA, obj: DWORD, how: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    if o == nil || (o.dwSize != DIDEVICEOBJECTINSTANCE_DX3A_SIZE && o.dwSize != size_of(DIDEVICEOBJECTINSTANCEA)) {
+        return DIERR_INVALIDPARAM
+    }
+    sz := o.dwSize
+    tmp: DIDEVICEOBJECTINSTANCEA
+    tmp.dwSize = size_of(DIDEVICEOBJECTINSTANCEA)
+    hr := dev8_get_object_info_a(dev8_from_a(this), &tmp, obj, how)
+    if hr == DI_OK {
+        tmp.dwSize = sz
+        mem.copy(o, &tmp, int(sz))
+    }
+    return hr
+}
+@(private) dev8a_get_device_info :: proc "stdcall" (this: ^IDirectInputDevice8A, d: ^DIDEVICEINSTANCEA) -> HRESULT {
+    context = runtime.default_context()
+    if d == nil || (d.dwSize != DIDEVICEINSTANCE_DX3A_SIZE && d.dwSize != size_of(DIDEVICEINSTANCEA)) { return DIERR_INVALIDPARAM }
+    sz := d.dwSize
+    tmp: DIDEVICEINSTANCEA
+    tmp.dwSize = sz
+    s := dev8_from_a(this)
+    fill_device_instance_a(s.guid, s.kind, s.ds_model, &tmp)
+    mem.copy(d, &tmp, int(sz))
+    return DI_OK
+}
 @(private) dev8a_run_control_panel :: proc "stdcall" (this: ^IDirectInputDevice8A, hw: HWND, fl: DWORD) -> HRESULT { context = runtime.default_context(); _ = b.platform_open_control_panel(hw); return DI_OK }
 @(private) dev8a_initialize :: proc "stdcall" (this: ^IDirectInputDevice8A, h: HINSTANCE, v: DWORD, g: REFGUID) -> HRESULT { context = runtime.default_context(); return dev8_initialize(dev8_from_a(this), h, v, g) }
 @(private) dev8a_create_effect :: proc "stdcall" (this: ^IDirectInputDevice8A, g: REFGUID, e: LPVOID, pp: ^^IDirectInputEffect, o: ^IUnknown) -> HRESULT { context = runtime.default_context(); return dev8_create_effect(dev8_from_a(this), g, e, pp) }
@@ -2284,8 +2318,32 @@ dev8_send_ff_command :: proc(self: ^DirectInputDevice8_Impl, fl: DWORD) -> HRESU
 @(private) dev8w_set_data_format :: proc "stdcall" (this: ^IDirectInputDevice8W, df: ^DIDATAFORMAT) -> HRESULT { context = runtime.default_context(); return dev8_set_data_format(dev8_from_w(this), df) }
 @(private) dev8w_set_event_notification :: proc "stdcall" (this: ^IDirectInputDevice8W, h: HANDLE) -> HRESULT { context = runtime.default_context(); return dev8_set_event_notification(dev8_from_w(this), h) }
 @(private) dev8w_set_cooperative_level :: proc "stdcall" (this: ^IDirectInputDevice8W, hw: HWND, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_set_coop_level(dev8_from_w(this), hw, fl) }
-@(private) dev8w_get_object_info :: proc "stdcall" (this: ^IDirectInputDevice8W, o: ^DIDEVICEOBJECTINSTANCEW, obj: DWORD, how: DWORD) -> HRESULT { return dev8_get_object_info_w(dev8_from_w(this), o, obj, how) }
-@(private) dev8w_get_device_info :: proc "stdcall" (this: ^IDirectInputDevice8W, d: ^DIDEVICEINSTANCEW) -> HRESULT { if d == nil || d.dwSize < size_of(DIDEVICEINSTANCEW) { return DIERR_INVALIDPARAM }; s := dev8_from_w(this); fill_device_instance_w(s.guid, s.kind, s.ds_model, d); return DI_OK }
+@(private) dev8w_get_object_info :: proc "stdcall" (this: ^IDirectInputDevice8W, o: ^DIDEVICEOBJECTINSTANCEW, obj: DWORD, how: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    if o == nil || (o.dwSize != DIDEVICEOBJECTINSTANCE_DX3W_SIZE && o.dwSize != size_of(DIDEVICEOBJECTINSTANCEW)) {
+        return DIERR_INVALIDPARAM
+    }
+    sz := o.dwSize
+    tmp: DIDEVICEOBJECTINSTANCEW
+    tmp.dwSize = size_of(DIDEVICEOBJECTINSTANCEW)
+    hr := dev8_get_object_info_w(dev8_from_w(this), &tmp, obj, how)
+    if hr == DI_OK {
+        tmp.dwSize = sz
+        mem.copy(o, &tmp, int(sz))
+    }
+    return hr
+}
+@(private) dev8w_get_device_info :: proc "stdcall" (this: ^IDirectInputDevice8W, d: ^DIDEVICEINSTANCEW) -> HRESULT {
+    context = runtime.default_context()
+    if d == nil || (d.dwSize != DIDEVICEINSTANCE_DX3W_SIZE && d.dwSize != size_of(DIDEVICEINSTANCEW)) { return DIERR_INVALIDPARAM }
+    sz := d.dwSize
+    tmp: DIDEVICEINSTANCEW
+    tmp.dwSize = sz
+    s := dev8_from_w(this)
+    fill_device_instance_w(s.guid, s.kind, s.ds_model, &tmp)
+    mem.copy(d, &tmp, int(sz))
+    return DI_OK
+}
 @(private) dev8w_run_control_panel :: proc "stdcall" (this: ^IDirectInputDevice8W, hw: HWND, fl: DWORD) -> HRESULT { context = runtime.default_context(); _ = b.platform_open_control_panel(hw); return DI_OK }
 @(private) dev8w_initialize :: proc "stdcall" (this: ^IDirectInputDevice8W, h: HINSTANCE, v: DWORD, g: REFGUID) -> HRESULT { context = runtime.default_context(); return dev8_initialize(dev8_from_w(this), h, v, g) }
 @(private) dev8w_create_effect :: proc "stdcall" (this: ^IDirectInputDevice8W, g: REFGUID, e: LPVOID, pp: ^^IDirectInputEffect, o: ^IUnknown) -> HRESULT { context = runtime.default_context(); return dev8_create_effect(dev8_from_w(this), g, e, pp) }

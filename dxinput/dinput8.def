@@ -1,27 +1,7 @@
 LIBRARY dinput8
 EXPORTS
-    ; XInput 1.3 / 1.4 / 9.1.0 (exact Microsoft ordinals for ordinal-based imports)
-    XInputGetState                  @2
-    XInputSetState                  @3
-    XInputGetCapabilities           @4
-    XInputEnable                    @5
-    XInputGetDSoundAudioDeviceGuids @6
-    XInputGetBatteryInformation     @7
-    XInputGetKeystroke              @8
-    XInputGetAudioDeviceIds         @9
-
-    ; DirectInput 8
-    DirectInput8Create              @10
-    DllCanUnloadNow                 @11 PRIVATE
-    DllGetClassObject               @12 PRIVATE
-    DllRegisterServer               @13 PRIVATE
-    DllUnregisterServer             @14 PRIVATE
-
-    ; Undocumented & XInput 1.4 ordinals
-    XInputGetStateEx                @100
-    XInputWaitForGuideButton        @101
-    XInputCancelGuideButtonWait     @102
-    XInputPowerOffController        @103
-    XInputGetBaseBusInformation     @104
-    XInputGetCapabilitiesEx         @108
-
+    DirectInput8Create  @1
+    DllCanUnloadNow     @2 PRIVATE
+    DllGetClassObject   @3 PRIVATE
+    DllRegisterServer   @4 PRIVATE
+    DllUnregisterServer @5 PRIVATE

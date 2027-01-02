@@ -846,6 +846,9 @@ xinput_get_state_impl :: proc(dwUserIndex: DWORD, pState: ^XINPUT_STATE, include
         return ERROR_SUCCESS
     }
     if !b.has_test_gamepad_enumerator() {
+        if include_guide {
+            return xinput_sys_get_state_ex(dwUserIndex, pState)
+        }
         return xinput_sys_get_state(dwUserIndex, pState)
     }
     return ERROR_DEVICE_NOT_CONNECTED
@@ -1079,6 +1082,10 @@ XInputGetCapabilitiesEx :: proc "stdcall" (
         return ERROR_SUCCESS
     }
     if !b.has_test_gamepad_enumerator() {
+        ex_res := xinput_sys_get_capabilities_ex(a1, dwUserIndex, dwFlags, pCapabilities)
+        if ex_res == ERROR_SUCCESS {
+            return ERROR_SUCCESS
+        }
         caps: XINPUT_CAPABILITIES
         res := xinput_sys_get_capabilities(dwUserIndex, dwFlags, &caps)
         if res == ERROR_SUCCESS {
@@ -1448,6 +1455,9 @@ XInputPowerOffController :: proc "stdcall" (dwUserIndex: DWORD) -> DWORD {
     xinput_maybe_probe_locked(dwUserIndex)
     slot := &g_xinput_slots[dwUserIndex]
     if !slot.connected {
+        if !b.has_test_gamepad_enumerator() {
+            return xinput_sys_power_off_controller(dwUserIndex)
+        }
         return ERROR_DEVICE_NOT_CONNECTED
     }
     xinput_write_rumble_locked(slot, 0, 0)
@@ -1468,23 +1478,31 @@ XInputGetBaseBusInformation :: proc "stdcall" (dwUserIndex: DWORD, pBusInfo: ^XI
 
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 
-    sync.mutex_lock(&g_xinput_mutex)
-    defer sync.mutex_unlock(&g_xinput_mutex)
+    connected := false
+    {
+        sync.mutex_lock(&g_xinput_mutex)
+        defer sync.mutex_unlock(&g_xinput_mutex)
 
-    xinput_maybe_probe_locked(dwUserIndex)
-    slot := &g_xinput_slots[dwUserIndex]
-    if !slot.connected {
-        return ERROR_DEVICE_NOT_CONNECTED
+        xinput_maybe_probe_locked(dwUserIndex)
+        slot := &g_xinput_slots[dwUserIndex]
+        if slot.connected {
+            connected = true
+            pBusInfo^ = XINPUT_BUSINFO{
+                VendorId  = slot.vid,
+                ProductId = slot.pid,
+                BusType   = 1 if slot.state.transport == .USB else 2,
+                Flags     = 0,
+                Reserved  = 0,
+            }
+        }
     }
-
-    pBusInfo^ = XINPUT_BUSINFO{
-        VendorId  = slot.vid,
-        ProductId = slot.pid,
-        BusType   = 1 if slot.state.transport == .USB else 2,
-        Flags     = 0,
-        Reserved  = 0,
+    if connected {
+        return ERROR_SUCCESS
     }
-    return ERROR_SUCCESS
+    if !b.has_test_gamepad_enumerator() {
+        return xinput_sys_get_base_bus_information(dwUserIndex, pBusInfo)
+    }
+    return ERROR_DEVICE_NOT_CONNECTED
 }
 
 // ============================================================================

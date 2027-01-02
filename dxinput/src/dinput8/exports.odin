@@ -13,10 +13,7 @@ DLL_PROCESS_DETACH :: DWORD(0)
 
 @(export)
 DllMain :: proc "stdcall" (hinstDLL: HINSTANCE, fdwReason: DWORD, lpvReserved: LPVOID) -> BOOL {
-    if fdwReason == DLL_PROCESS_ATTACH {
-        context = runtime.default_context()
-        b.platform_debug_log("DllMain: PROCESS_ATTACH")
-    } else if fdwReason == DLL_PROCESS_DETACH && lpvReserved == nil {
+    if fdwReason == DLL_PROCESS_DETACH && lpvReserved == nil {
         context = runtime.default_context()
         xinput_shutdown()
     }

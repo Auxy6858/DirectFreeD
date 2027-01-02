@@ -25,7 +25,12 @@ foreign import win_kernel32_extra "system:Kernel32.lib"
 
 @(default_calling_convention = "system")
 foreign win_user32_extra {
-    GetKeyNameTextW :: proc(lParam: win.LONG, lpString: win.LPWSTR, cchSize: win.c_int) -> win.c_int ---
+    GetKeyNameTextW              :: proc(lParam: win.LONG, lpString: win.LPWSTR, cchSize: win.c_int) -> win.c_int ---
+    GetRegisteredRawInputDevices :: proc(pRawInputDevices: [^]win.RAWINPUTDEVICE, puiNumDevices: ^win.UINT, cbSize: win.UINT) -> win.UINT ---
+    ClipCursor                   :: proc(lpRect: ^win.RECT) -> win.BOOL ---
+    ShowCursor                   :: proc(bShow: win.BOOL) -> win.c_int ---
+    GetClientRect                :: proc(hWnd: win.HWND, lpRect: ^win.RECT) -> win.BOOL ---
+    ClientToScreen               :: proc(hWnd: win.HWND, lpPoint: ^win.POINT) -> win.BOOL ---
 }
 
 @(default_calling_convention = "system")
@@ -255,28 +260,62 @@ raw_sink_register_devices :: proc "contextless" (hwnd: win.HWND) -> bool {
         mouse_flags |= win.RIDEV_NOLEGACY
     }
 
-    rids := [2]win.RAWINPUTDEVICE{
-        {
+    // Check if the host game already registered Raw Input for mouse or keyboard.
+    // Win32 only allows one target HWND per (UsagePage, Usage) per process, so
+    // registering unconditionally would steal WM_INPUT from the game itself.
+    mouse_owned_by_game := false
+    kbd_owned_by_game   := false
+    existing_count: win.UINT = 0
+    _ = GetRegisteredRawInputDevices(nil, &existing_count, size_of(win.RAWINPUTDEVICE))
+    if existing_count > 0 && existing_count <= 64 {
+        existing: [64]win.RAWINPUTDEVICE
+        n := GetRegisteredRawInputDevices(raw_data(existing[:]), &existing_count, size_of(win.RAWINPUTDEVICE))
+        if n != max(win.UINT) {
+            for i in 0 ..< int(n) {
+                d := existing[i]
+                if d.usUsagePage == win.HID_USAGE_PAGE_GENERIC && d.hwndTarget != nil && d.hwndTarget != hwnd {
+                    if d.usUsage == win.HID_USAGE_GENERIC_MOUSE {
+                        mouse_owned_by_game = true
+                    } else if d.usUsage == win.HID_USAGE_GENERIC_KEYBOARD {
+                        kbd_owned_by_game = true
+                    }
+                }
+            }
+        }
+    }
+
+    rids: [2]win.RAWINPUTDEVICE
+    rid_count: win.UINT = 0
+    if !mouse_owned_by_game {
+        rids[rid_count] = win.RAWINPUTDEVICE{
             usUsagePage = win.HID_USAGE_PAGE_GENERIC,
             usUsage     = win.HID_USAGE_GENERIC_MOUSE,
             dwFlags     = mouse_flags,
             hwndTarget  = hwnd,
-        },
-        {
+        }
+        rid_count += 1
+    }
+    if !kbd_owned_by_game {
+        rids[rid_count] = win.RAWINPUTDEVICE{
             usUsagePage = win.HID_USAGE_PAGE_GENERIC,
             usUsage     = win.HID_USAGE_GENERIC_KEYBOARD,
             dwFlags     = kbd_flags,
             hwndTarget  = hwnd,
-        },
+        }
+        rid_count += 1
     }
-    if win.RegisterRawInputDevices(&rids[0], 2, size_of(win.RAWINPUTDEVICE)) {
+    if rid_count == 0 {
+        return false
+    }
+    if win.RegisterRawInputDevices(&rids[0], rid_count, size_of(win.RAWINPUTDEVICE)) {
         return true
     }
 
     // Retry with plain RIDEV_INPUTSINK if optional exclusive/hotkey flags were rejected.
-    rids[0].dwFlags = win.RIDEV_INPUTSINK
-    rids[1].dwFlags = win.RIDEV_INPUTSINK
-    return bool(win.RegisterRawInputDevices(&rids[0], 2, size_of(win.RAWINPUTDEVICE)))
+    for i in 0 ..< int(rid_count) {
+        rids[i].dwFlags = win.RIDEV_INPUTSINK
+    }
+    return bool(win.RegisterRawInputDevices(&rids[0], rid_count, size_of(win.RAWINPUTDEVICE)))
 }
 
 @(private)
@@ -403,6 +442,16 @@ raw_sink_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WP
 }
 
 @(private)
+raw_sink_signal_ready :: proc "system" () {
+    win.EnterCriticalSection(&g_raw_sink_cs)
+    ev := g_raw_sink_ready_event
+    if ev != nil {
+        _ = win.SetEvent(ev)
+    }
+    win.LeaveCriticalSection(&g_raw_sink_cs)
+}
+
+@(private)
 raw_sink_thread_proc :: proc "system" (param: rawptr) -> win.DWORD {
     g_raw_sink_thread_id = win.GetCurrentThreadId()
 
@@ -437,25 +486,19 @@ raw_sink_thread_proc :: proc "system" (param: rawptr) -> win.DWORD {
         nil,
     )
     if hwnd == nil {
-        if g_raw_sink_ready_event != nil {
-            _ = win.SetEvent(g_raw_sink_ready_event)
-        }
+        raw_sink_signal_ready()
         return 1
     }
 
     if !raw_sink_register_devices(hwnd) {
         _ = win.DestroyWindow(hwnd)
-        if g_raw_sink_ready_event != nil {
-            _ = win.SetEvent(g_raw_sink_ready_event)
-        }
+        raw_sink_signal_ready()
         return 2
     }
 
     g_raw_sink_hwnd = hwnd
     sync.atomic_store(&g_raw_sink_active, true)
-    if g_raw_sink_ready_event != nil {
-        _ = win.SetEvent(g_raw_sink_ready_event)
-    }
+    raw_sink_signal_ready()
 
     msg: win.MSG
     for {
@@ -501,14 +544,25 @@ ensure_raw_input_sink :: proc() -> bool {
 
     g_raw_sink_thread = win.CreateThread(nil, 0, raw_sink_thread_proc, nil, 0, nil)
     if g_raw_sink_thread == nil {
-        win.CloseHandle(g_raw_sink_ready_event)
+        win.EnterCriticalSection(&g_raw_sink_cs)
+        ev := g_raw_sink_ready_event
         g_raw_sink_ready_event = nil
+        win.LeaveCriticalSection(&g_raw_sink_cs)
+        if ev != nil {
+            win.CloseHandle(ev)
+        }
         return false
     }
 
-    _ = win.WaitForSingleObject(g_raw_sink_ready_event, 500)
-    win.CloseHandle(g_raw_sink_ready_event)
+    _ = win.WaitForSingleObject(g_raw_sink_ready_event, 2000)
+
+    win.EnterCriticalSection(&g_raw_sink_cs)
+    ev := g_raw_sink_ready_event
     g_raw_sink_ready_event = nil
+    win.LeaveCriticalSection(&g_raw_sink_cs)
+    if ev != nil {
+        win.CloseHandle(ev)
+    }
 
     active := sync.atomic_load(&g_raw_sink_active)
     if !active {
@@ -1737,6 +1791,9 @@ platform_unregister_com_server :: proc() -> i32 {
     return E_FAIL
 }
 
+@(private)
+g_mouse_cursor_confined: bool = false
+
 platform_set_cooperative_level :: proc(handle: Platform_Device_Handle, hwnd: rawptr, flags: u32) -> bool {
     if handle == nil {
         return false
@@ -1744,6 +1801,28 @@ platform_set_cooperative_level :: proc(handle: Platform_Device_Handle, hwnd: raw
     h := cast(^Win_Device_Handle)handle
     h.coop_hwnd = win.HWND(hwnd)
     h.coop_flags = flags
+
+    if h.kind == .Mouse {
+        if (flags & DISCL_EXCLUSIVE_FLAG) != 0 && h.coop_hwnd != nil {
+            rc: win.RECT
+            if GetClientRect(h.coop_hwnd, &rc) != false {
+                tl := win.POINT{rc.left, rc.top}
+                br := win.POINT{rc.right, rc.bottom}
+                if ClientToScreen(h.coop_hwnd, &tl) != false && ClientToScreen(h.coop_hwnd, &br) != false {
+                    clip := win.RECT{tl.x, tl.y, br.x, br.y}
+                    _ = ClipCursor(&clip)
+                }
+            }
+            if !g_mouse_cursor_confined {
+                _ = ShowCursor(false)
+                g_mouse_cursor_confined = true
+            }
+        } else if g_mouse_cursor_confined {
+            _ = ClipCursor(nil)
+            _ = ShowCursor(true)
+            g_mouse_cursor_confined = false
+        }
+    }
 
     if h.kind == .Keyboard || h.kind == .Mouse {
         if ensure_raw_input_sink() {

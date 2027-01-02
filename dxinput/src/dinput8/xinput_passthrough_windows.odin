@@ -10,6 +10,7 @@ import win "core:sys/windows"
 // Loads Microsoft's real `xinput1_4.dll` (falling back to `xinput1_3.dll`)
 // strictly from the Windows System directory returned by GetSystemDirectoryW
 // so a game-directory drop-in DLL can never recursively load itself.
+// Also resolves undocumented/extended ordinals (@100..@104, @108).
 // ============================================================================
 
 @(private)
@@ -35,6 +36,25 @@ PFN_XInputGetDSoundAudioDeviceGuids :: #type proc "stdcall" (dwUserIndex: DWORD,
 @(private)
 PFN_XInputEnable :: #type proc "stdcall" (enable: BOOL)
 
+// Undocumented / extended ordinals
+@(private)
+PFN_XInputGetStateEx :: #type proc "stdcall" (dwUserIndex: DWORD, pState: ^XINPUT_STATE) -> DWORD
+@(private)
+PFN_XInputWaitForGuideButton :: #type proc "stdcall" (dwUserIndex: DWORD, dwFlag: DWORD, pUnKnown: LPVOID) -> DWORD
+@(private)
+PFN_XInputCancelGuideButtonWait :: #type proc "stdcall" (dwUserIndex: DWORD) -> DWORD
+@(private)
+PFN_XInputPowerOffController :: #type proc "stdcall" (dwUserIndex: DWORD) -> DWORD
+@(private)
+PFN_XInputGetBaseBusInformation :: #type proc "stdcall" (dwUserIndex: DWORD, pBusInfo: ^XINPUT_BUSINFO) -> DWORD
+@(private)
+PFN_XInputGetCapabilitiesEx :: #type proc "stdcall" (
+    dwReserved:    DWORD,
+    dwUserIndex:   DWORD,
+    dwFlags:       DWORD,
+    pCapabilities: ^XINPUT_CAPABILITIES_EX,
+) -> DWORD
+
 @(private)
 XInput_Sys_API :: struct {
     module:                      win.HMODULE,
@@ -46,6 +66,12 @@ XInput_Sys_API :: struct {
     get_audio_device_ids:        PFN_XInputGetAudioDeviceIds,
     get_dsound_audio_guids:      PFN_XInputGetDSoundAudioDeviceGuids,
     enable:                      PFN_XInputEnable,
+    get_state_ex:                PFN_XInputGetStateEx,
+    wait_for_guide_button:       PFN_XInputWaitForGuideButton,
+    cancel_guide_button_wait:    PFN_XInputCancelGuideButtonWait,
+    power_off_controller:        PFN_XInputPowerOffController,
+    get_base_bus_information:    PFN_XInputGetBaseBusInformation,
+    get_capabilities_ex:         PFN_XInputGetCapabilitiesEx,
 }
 
 @(private)
@@ -54,6 +80,11 @@ g_xinput_sys_mutex: sync.Mutex
 g_xinput_sys_init_done: bool = false
 @(private)
 g_xinput_sys: XInput_Sys_API
+
+@(private)
+get_proc_by_ordinal :: proc(mod: win.HMODULE, ordinal: u16) -> rawptr {
+    return win.GetProcAddress(mod, cstring(rawptr(uintptr(ordinal))))
+}
 
 @(private)
 xinput_sys_try_load_dll :: proc(sys_dir: []win.WCHAR, dll_name: string) -> win.HMODULE {
@@ -121,6 +152,21 @@ xinput_sys_ensure_init :: proc() {
     g_xinput_sys.get_audio_device_ids    = cast(PFN_XInputGetAudioDeviceIds)win.GetProcAddress(mod, "XInputGetAudioDeviceIds")
     g_xinput_sys.get_dsound_audio_guids  = cast(PFN_XInputGetDSoundAudioDeviceGuids)win.GetProcAddress(mod, "XInputGetDSoundAudioDeviceGuids")
     g_xinput_sys.enable                  = cast(PFN_XInputEnable)win.GetProcAddress(mod, "XInputEnable")
+
+    // Resolve undocumented / extended ordinals from real system XInput.
+    g_xinput_sys.get_state_ex             = cast(PFN_XInputGetStateEx)get_proc_by_ordinal(mod, 100)
+    g_xinput_sys.wait_for_guide_button    = cast(PFN_XInputWaitForGuideButton)get_proc_by_ordinal(mod, 101)
+    g_xinput_sys.cancel_guide_button_wait = cast(PFN_XInputCancelGuideButtonWait)get_proc_by_ordinal(mod, 102)
+    g_xinput_sys.power_off_controller     = cast(PFN_XInputPowerOffController)get_proc_by_ordinal(mod, 103)
+    g_xinput_sys.get_base_bus_information = cast(PFN_XInputGetBaseBusInformation)get_proc_by_ordinal(mod, 104)
+    g_xinput_sys.get_capabilities_ex      = cast(PFN_XInputGetCapabilitiesEx)get_proc_by_ordinal(mod, 108)
+
+    // If xinput1_4 didn't have XInputGetDSoundAudioDeviceGuids, try xinput1_3 for it.
+    if g_xinput_sys.get_dsound_audio_guids == nil {
+        if mod13 := xinput_sys_try_load_dll(sys_dir, "xinput1_3.dll"); mod13 != nil {
+            g_xinput_sys.get_dsound_audio_guids = cast(PFN_XInputGetDSoundAudioDeviceGuids)win.GetProcAddress(mod13, "XInputGetDSoundAudioDeviceGuids")
+        }
+    }
 }
 
 xinput_sys_available :: proc() -> bool {
@@ -134,6 +180,17 @@ xinput_sys_get_state :: proc(dwUserIndex: DWORD, pState: ^XINPUT_STATE) -> DWORD
         return ERROR_DEVICE_NOT_CONNECTED
     }
     return g_xinput_sys.get_state(dwUserIndex, pState)
+}
+
+xinput_sys_get_state_ex :: proc(dwUserIndex: DWORD, pState: ^XINPUT_STATE) -> DWORD {
+    xinput_sys_ensure_init()
+    if g_xinput_sys.get_state_ex != nil {
+        return g_xinput_sys.get_state_ex(dwUserIndex, pState)
+    }
+    if g_xinput_sys.get_state != nil {
+        return g_xinput_sys.get_state(dwUserIndex, pState)
+    }
+    return ERROR_DEVICE_NOT_CONNECTED
 }
 
 xinput_sys_set_state :: proc(dwUserIndex: DWORD, pVibration: ^XINPUT_VIBRATION) -> DWORD {
@@ -150,6 +207,19 @@ xinput_sys_get_capabilities :: proc(dwUserIndex: DWORD, dwFlags: DWORD, pCapabil
         return ERROR_DEVICE_NOT_CONNECTED
     }
     return g_xinput_sys.get_capabilities(dwUserIndex, dwFlags, pCapabilities)
+}
+
+xinput_sys_get_capabilities_ex :: proc(
+    dwReserved:    DWORD,
+    dwUserIndex:   DWORD,
+    dwFlags:       DWORD,
+    pCapabilities: ^XINPUT_CAPABILITIES_EX,
+) -> DWORD {
+    xinput_sys_ensure_init()
+    if g_xinput_sys.get_capabilities_ex != nil {
+        return g_xinput_sys.get_capabilities_ex(dwReserved, dwUserIndex, dwFlags, pCapabilities)
+    }
+    return ERROR_DEVICE_NOT_CONNECTED
 }
 
 xinput_sys_get_battery_info :: proc(dwUserIndex: DWORD, devType: BYTE, pBatteryInformation: ^XINPUT_BATTERY_INFORMATION) -> DWORD {
@@ -188,6 +258,38 @@ xinput_sys_get_dsound_audio_guids :: proc(dwUserIndex: DWORD, pDSoundRenderGuid:
         return ERROR_DEVICE_NOT_CONNECTED
     }
     return g_xinput_sys.get_dsound_audio_guids(dwUserIndex, pDSoundRenderGuid, pDSoundCaptureGuid)
+}
+
+xinput_sys_wait_for_guide_button :: proc(dwUserIndex: DWORD, dwFlag: DWORD, pUnKnown: LPVOID) -> DWORD {
+    xinput_sys_ensure_init()
+    if g_xinput_sys.wait_for_guide_button == nil {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    return g_xinput_sys.wait_for_guide_button(dwUserIndex, dwFlag, pUnKnown)
+}
+
+xinput_sys_cancel_guide_button_wait :: proc(dwUserIndex: DWORD) -> DWORD {
+    xinput_sys_ensure_init()
+    if g_xinput_sys.cancel_guide_button_wait == nil {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    return g_xinput_sys.cancel_guide_button_wait(dwUserIndex)
+}
+
+xinput_sys_power_off_controller :: proc(dwUserIndex: DWORD) -> DWORD {
+    xinput_sys_ensure_init()
+    if g_xinput_sys.power_off_controller == nil {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    return g_xinput_sys.power_off_controller(dwUserIndex)
+}
+
+xinput_sys_get_base_bus_information :: proc(dwUserIndex: DWORD, pBusInfo: ^XINPUT_BUSINFO) -> DWORD {
+    xinput_sys_ensure_init()
+    if g_xinput_sys.get_base_bus_information == nil {
+        return ERROR_DEVICE_NOT_CONNECTED
+    }
+    return g_xinput_sys.get_base_bus_information(dwUserIndex, pBusInfo)
 }
 
 xinput_sys_enable :: proc(enable: BOOL) {
