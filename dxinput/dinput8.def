@@ -17,6 +17,11 @@ EXPORTS
     DllRegisterServer               @13 PRIVATE
     DllUnregisterServer             @14 PRIVATE
 
-    ; Undocumented XInput ordinal #100
+    ; Undocumented & XInput 1.4 ordinals
     XInputGetStateEx                @100
+    XInputWaitForGuideButton        @101
+    XInputCancelGuideButtonWait     @102
+    XInputPowerOffController        @103
+    XInputGetBaseBusInformation     @104
+    XInputGetCapabilitiesEx         @108
 

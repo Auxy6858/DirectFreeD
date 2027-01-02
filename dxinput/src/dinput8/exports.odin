@@ -154,10 +154,12 @@ DllGetClassObject :: proc "stdcall" (rclsid: REFCLSID, riid: REFIID, ppv: ^LPVOI
 
 @(export)
 DllRegisterServer :: proc "stdcall" () -> HRESULT {
-    return S_OK
+    context = runtime.default_context()
+    return HRESULT(b.platform_register_com_server())
 }
 
 @(export)
 DllUnregisterServer :: proc "stdcall" () -> HRESULT {
-    return S_OK
+    context = runtime.default_context()
+    return HRESULT(b.platform_unregister_com_server())
 }

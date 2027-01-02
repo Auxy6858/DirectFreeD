@@ -30,6 +30,13 @@ DS4_REPORT_ID_BT_OUTPUT  :: u8(0x11)
 DS4_REPORT_ID_USB_CALIB  :: u8(0x02)
 DS4_REPORT_ID_BT_CALIB   :: u8(0x05)
 
+// DualSense (DS5) HID report IDs
+DUALSENSE_REPORT_ID_USB_INPUT  :: u8(0x01)
+DUALSENSE_REPORT_ID_USB_OUTPUT :: u8(0x02)
+DUALSENSE_REPORT_ID_BT_INPUT   :: u8(0x31)
+DUALSENSE_REPORT_ID_BT_OUTPUT  :: u8(0x31)
+DUALSENSE_REPORT_ID_BT_CALIB   :: u8(0x05)
+
 // Bluetooth CRC-32 seed bytes (prepended virtually before hashing)
 DS4_CRC_SEED_BT_INPUT   :: u8(0xA1)
 DS4_CRC_SEED_BT_OUTPUT  :: u8(0xA2)
@@ -48,6 +55,8 @@ Controller_Model :: enum {
     Unknown,
     DualShock4,
     DualSense,
+    GenericHID,
+    XInputPassthrough,
 }
 
 DS4_Transport :: enum {
@@ -114,8 +123,20 @@ DualShock_State :: struct {
     microphone:      bool,
     gyro:            [3]i16, // pitch, yaw, roll
     accel:           [3]i16, // x, y, z
-    touch_timestamp: u8,
-    touches:         [2]Touch_Point,
+    touch_timestamp:      u8,
+    touches:              [2]Touch_Point,
+    // Extended fields for generic HID controllers & rich output state
+    extra_buttons:        [128]u8, // First 14 mirror buttons[0..14] for DS4/DualSense
+    num_buttons:          u8,      // 14 for DS4/DualSense, up to 128 for generic HID
+    sliders:              [2]u8,   // 0..255 (128 = center)
+    povs:                 [4]u32,  // DirectInput POV angles (0xFFFFFFFF = centered)
+    has_generic_layout:   bool,
+    generic_axes:         [8]i32,  // Normalized 0..65535 for X,Y,Z,Rx,Ry,Rz,Slider0,Slider1
+    generic_axis_present: [8]bool,
+    led_r:                u8,
+    led_g:                u8,
+    led_b:                u8,
+    player_leds:          u8,
 }
 
 // IMU factory calibration values (from USB 0x02 / BT 0x05 feature report).
@@ -193,6 +214,18 @@ ds4_crc32 :: proc "contextless" (seed: u8, data: []u8) -> u32 {
     return ~crc
 }
 
+@(private)
+populate_ds_compat_fields :: proc "contextless" (out: ^DualShock_State) {
+    out.num_buttons = 14
+    for i in 0 ..< 14 {
+        out.extra_buttons[i] = out.buttons[i]
+    }
+    out.povs[0] = dpad_hat_to_di_pov(out.dpad_hat)
+    out.povs[1] = 0xFFFFFFFF
+    out.povs[2] = 0xFFFFFFFF
+    out.povs[3] = 0xFFFFFFFF
+}
+
 // Parse the 30-byte common DualShock 4 controller block (or first 9 bytes for minimal BT 0x01).
 parse_ds4_common :: proc "contextless" (common: []u8, out: ^DualShock_State) {
     out.left_x  = common[0]
@@ -225,6 +258,8 @@ parse_ds4_common :: proc "contextless" (common: []u8, out: ^DualShock_State) {
 
     out.l2_trigger = common[7]
     out.r2_trigger = common[8]
+
+    populate_ds_compat_fields(out)
 
     if len(common) < 30 {
         return
@@ -347,44 +382,129 @@ parse_ds4_report :: proc "contextless" (report: []u8, out: ^DualShock_State, ver
     }
 }
 
+// Parse the common DualSense (DS5) input payload starting at the left stick X byte
+// (report[1:] for USB 0x01, report[2:74] for Bluetooth 0x31).
+@(private)
+parse_dualsense_common :: proc "contextless" (payload: []u8, out: ^DualShock_State) {
+    out.left_x     = payload[0]
+    out.left_y     = payload[1]
+    out.right_x    = payload[2]
+    out.right_y    = payload[3]
+    out.l2_trigger = payload[4]
+    out.r2_trigger = payload[5]
+    out.sequence   = payload[6]
+
+    b7 := payload[7]
+    b8 := payload[8]
+    b9 := payload[9]
+
+    out.dpad_hat = b7 & 0x0F
+    out.buttons[DS_BTN_SQUARE]   = 0x80 if (b7 & 0x10) != 0 else 0x00
+    out.buttons[DS_BTN_CROSS]    = 0x80 if (b7 & 0x20) != 0 else 0x00
+    out.buttons[DS_BTN_CIRCLE]   = 0x80 if (b7 & 0x40) != 0 else 0x00
+    out.buttons[DS_BTN_TRIANGLE] = 0x80 if (b7 & 0x80) != 0 else 0x00
+
+    out.buttons[DS_BTN_L1]      = 0x80 if (b8 & 0x01) != 0 else 0x00
+    out.buttons[DS_BTN_R1]      = 0x80 if (b8 & 0x02) != 0 else 0x00
+    out.buttons[DS_BTN_L2]      = 0x80 if (b8 & 0x04) != 0 else 0x00
+    out.buttons[DS_BTN_R2]      = 0x80 if (b8 & 0x08) != 0 else 0x00
+    out.buttons[DS_BTN_SHARE]   = 0x80 if (b8 & 0x10) != 0 else 0x00
+    out.buttons[DS_BTN_OPTIONS] = 0x80 if (b8 & 0x20) != 0 else 0x00
+    out.buttons[DS_BTN_L3]      = 0x80 if (b8 & 0x40) != 0 else 0x00
+    out.buttons[DS_BTN_R3]      = 0x80 if (b8 & 0x80) != 0 else 0x00
+
+    out.buttons[DS_BTN_PS]       = 0x80 if (b9 & 0x01) != 0 else 0x00
+    out.buttons[DS_BTN_TOUCHPAD] = 0x80 if (b9 & 0x02) != 0 else 0x00
+
+    populate_ds_compat_fields(out)
+    // DualSense Mute button sits at bit 2 of byte 9 in the common payload.
+    out.extra_buttons[14] = 0x80 if (b9 & 0x04) != 0 else 0x00
+
+    if len(payload) < 32 {
+        return
+    }
+
+    out.gyro[0]     = read_i16_le(payload, 15)
+    out.gyro[1]     = read_i16_le(payload, 17)
+    out.gyro[2]     = read_i16_le(payload, 19)
+    out.accel[0]    = read_i16_le(payload, 21)
+    out.accel[1]    = read_i16_le(payload, 23)
+    out.accel[2]    = read_i16_le(payload, 25)
+    out.timestamp   = read_u16_le(payload, 27)
+    out.temperature = payload[31]
+
+    if len(payload) >= 41 {
+        for i in 0 ..< 2 {
+            td := payload[32 + i*4 : 36 + i*4]
+            out.touches[i] = Touch_Point{
+                id     = td[0] & 0x7F,
+                active = (td[0] & 0x80) == 0,
+                x      = u16(td[1]) | (u16(td[2] & 0x0F) << 8),
+                y      = (u16(td[2]) >> 4) | (u16(td[3]) << 4),
+            }
+        }
+        out.touch_timestamp = payload[40]
+    }
+
+    if len(payload) >= 54 {
+        s0 := payload[52]
+        bat_state := s0 >> 4
+        out.battery       = s0 & 0x0F
+        out.charging      = bat_state == 0x01
+        out.usb_connected = bat_state == 0x01 || bat_state == 0x02
+
+        s1 := payload[53]
+        out.headphones = (s1 & 0x01) != 0
+        out.microphone = (s1 & 0x02) != 0
+    }
+}
+
 // Parse a DualSense (DS5) USB HID Input Report (Report ID 0x01, >= 11 bytes).
 parse_dualsense_usb_report :: proc "contextless" (report: []u8, out: ^DualShock_State) -> bool {
-    if len(report) < 11 || report[0] != 0x01 || out == nil {
+    if len(report) < 11 || report[0] != DUALSENSE_REPORT_ID_USB_INPUT || out == nil {
         return false
     }
 
     out^ = {}
-    out.model      = .DualSense
-    out.transport  = .USB
-    out.left_x     = report[1]
-    out.left_y     = report[2]
-    out.right_x    = report[3]
-    out.right_y    = report[4]
-    out.l2_trigger = report[5]
-    out.r2_trigger = report[6]
-
-    b8  := report[8]
-    b9  := report[9]
-    b10 := report[10]
-
-    out.dpad_hat = b8 & 0x0F
-    out.buttons[DS_BTN_SQUARE]   = 0x80 if (b8 & 0x10) != 0 else 0x00
-    out.buttons[DS_BTN_CROSS]    = 0x80 if (b8 & 0x20) != 0 else 0x00
-    out.buttons[DS_BTN_CIRCLE]   = 0x80 if (b8 & 0x40) != 0 else 0x00
-    out.buttons[DS_BTN_TRIANGLE] = 0x80 if (b8 & 0x80) != 0 else 0x00
-
-    out.buttons[DS_BTN_L1]      = 0x80 if (b9 & 0x01) != 0 else 0x00
-    out.buttons[DS_BTN_R1]      = 0x80 if (b9 & 0x02) != 0 else 0x00
-    out.buttons[DS_BTN_L2]      = 0x80 if (b9 & 0x04) != 0 else 0x00
-    out.buttons[DS_BTN_R2]      = 0x80 if (b9 & 0x08) != 0 else 0x00
-    out.buttons[DS_BTN_SHARE]   = 0x80 if (b9 & 0x10) != 0 else 0x00
-    out.buttons[DS_BTN_OPTIONS] = 0x80 if (b9 & 0x20) != 0 else 0x00
-    out.buttons[DS_BTN_L3]      = 0x80 if (b9 & 0x40) != 0 else 0x00
-    out.buttons[DS_BTN_R3]      = 0x80 if (b9 & 0x80) != 0 else 0x00
-
-    out.buttons[DS_BTN_PS]       = 0x80 if (b10 & 0x01) != 0 else 0x00
-    out.buttons[DS_BTN_TOUCHPAD] = 0x80 if (b10 & 0x02) != 0 else 0x00
+    out.model     = .DualSense
+    out.transport = .USB
+    parse_dualsense_common(report[1:], out)
     return true
+}
+
+// Parse a DualSense (DS5) Bluetooth full HID Input Report (Report ID 0x31, >= 78 bytes).
+parse_dualsense_bt_report :: proc "contextless" (report: []u8, out: ^DualShock_State, verify_crc := true) -> bool {
+    if len(report) < 78 || report[0] != DUALSENSE_REPORT_ID_BT_INPUT || out == nil {
+        return false
+    }
+    if verify_crc {
+        expected := read_u32_le(report, 74)
+        actual   := ds4_crc32(DS4_CRC_SEED_BT_INPUT, report[:74])
+        if actual != expected {
+            return false
+        }
+    }
+
+    out^ = {}
+    out.model     = .DualSense
+    out.transport = .Bluetooth
+    parse_dualsense_common(report[2:74], out)
+    return true
+}
+
+// Auto-dispatch DualSense input reports: 0x01 (USB) or 0x31 (Bluetooth full).
+parse_dualsense_report :: proc "contextless" (report: []u8, out: ^DualShock_State, verify_crc := true) -> bool {
+    if len(report) == 0 || out == nil {
+        return false
+    }
+    switch report[0] {
+    case DUALSENSE_REPORT_ID_USB_INPUT:
+        return parse_dualsense_usb_report(report, out)
+    case DUALSENSE_REPORT_ID_BT_INPUT:
+        return parse_dualsense_bt_report(report, out, verify_crc)
+    case:
+        return false
+    }
 }
 
 // Parse DualShock 4 USB calibration feature report (Report ID 0x02, 37 bytes).
@@ -507,23 +627,95 @@ build_ds4_bt_output_report :: proc "contextless" (
     return out
 }
 
-// Build a DualSense USB Output Report (Report ID 0x02, 48 bytes) for basic rumble & LED.
+@(private)
+has_nonzero_bytes :: proc "contextless" (b: [11]u8) -> bool {
+    for v in b {
+        if v != 0 {
+            return true
+        }
+    }
+    return false
+}
+
+@(private)
+fill_dualsense_output_common :: proc "contextless" (
+    common:        []u8,
+    rumble_weak:   u8,
+    rumble_strong: u8,
+    led_r:         u8,
+    led_g:         u8,
+    led_b:         u8,
+    player_leds:   u8,
+    l2_trigger:    [11]u8,
+    r2_trigger:    [11]u8,
+) {
+    valid0 := u8(0x03) // Valid flags0: enable vibration + rumble emulation
+    valid1 := u8(0x04) // Valid flags1: enable LED color
+
+    if has_nonzero_bytes(r2_trigger) {
+        valid0 |= 0x04 // enable right (R2) adaptive trigger
+        for i in 0 ..< 11 {
+            common[10 + i] = r2_trigger[i]
+        }
+    }
+    if has_nonzero_bytes(l2_trigger) {
+        valid0 |= 0x08 // enable left (L2) adaptive trigger
+        for i in 0 ..< 11 {
+            common[21 + i] = l2_trigger[i]
+        }
+    }
+    if player_leds != 0 {
+        valid1 |= 0x10 // enable player LED indicator
+        common[43] = player_leds
+    }
+
+    common[0]  = valid0
+    common[1]  = valid1
+    common[2]  = rumble_weak
+    common[3]  = rumble_strong
+    common[44] = led_r
+    common[45] = led_g
+    common[46] = led_b
+}
+
+// Build a DualSense USB Output Report (Report ID 0x02, 48 bytes) for rumble, lightbar RGB,
+// player indicator LEDs, and adaptive triggers.
 build_dualsense_usb_output_report :: proc "contextless" (
     rumble_weak:   u8,
     rumble_strong: u8,
     led_r:         u8,
     led_g:         u8,
     led_b:         u8,
+    player_leds:   u8 = 0,
+    l2_trigger:    [11]u8 = {},
+    r2_trigger:    [11]u8 = {},
 ) -> [48]u8 {
     out: [48]u8
-    out[0]  = 0x02 // USB Output Report ID
-    out[1]  = 0x03 // Valid flags0: enable vibration + rumble emulation
-    out[2]  = 0x04 // Valid flags1: enable LED color
-    out[3]  = rumble_weak
-    out[4]  = rumble_strong
-    out[45] = led_r
-    out[46] = led_g
-    out[47] = led_b
+    out[0] = DUALSENSE_REPORT_ID_USB_OUTPUT
+    fill_dualsense_output_common(out[1:], rumble_weak, rumble_strong, led_r, led_g, led_b, player_leds, l2_trigger, r2_trigger)
+    return out
+}
+
+// Build a DualSense Bluetooth Output Report (Report ID 0x31, 78 bytes) with CRC-32 (seed 0xA2).
+build_dualsense_bt_output_report :: proc "contextless" (
+    rumble_weak:   u8,
+    rumble_strong: u8,
+    led_r:         u8,
+    led_g:         u8,
+    led_b:         u8,
+    player_leds:   u8 = 0,
+    l2_trigger:    [11]u8 = {},
+    r2_trigger:    [11]u8 = {},
+    seq:           u8 = 0,
+) -> [78]u8 {
+    out: [78]u8
+    out[0] = DUALSENSE_REPORT_ID_BT_OUTPUT
+    out[1] = ((seq & 0x0F) << 4) | 0x02
+    out[2] = 0x02
+    fill_dualsense_output_common(out[3:74], rumble_weak, rumble_strong, led_r, led_g, led_b, player_leds, l2_trigger, r2_trigger)
+
+    crc := ds4_crc32(DS4_CRC_SEED_BT_OUTPUT, out[:74])
+    write_u32_le(out[:], 74, crc)
     return out
 }
 

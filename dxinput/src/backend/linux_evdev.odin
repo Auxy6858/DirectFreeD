@@ -57,9 +57,8 @@ Hidraw_Report_Descriptor :: struct {
 HIDIOCGRDESCSIZE :: u32((2 << 30) | (4 << 16) | ('H' << 8) | 0x01)
 HIDIOCGRDESC     :: u32((2 << 30) | (size_of(Hidraw_Report_Descriptor) << 16) | ('H' << 8) | 0x02)
 
-// Returns true if a HID report descriptor defines a top-level Generic Desktop
-// Application collection for Joystick (0x04) or Gamepad (0x05).
-hid_descriptor_is_gamepad :: proc "contextless" (desc: []u8) -> bool {
+// Returns the top-level Generic Desktop Joystick (0x04) or Gamepad (0x05) usage if present.
+hid_descriptor_gamepad_usage :: proc "contextless" (desc: []u8) -> (usage_out: u16, ok: bool) {
     usage_page := u32(0)
     usage      := u32(0)
     has_usage  := false
@@ -110,7 +109,7 @@ hid_descriptor_is_gamepad :: proc "contextless" (desc: []u8) -> bool {
             if tag == 0x0A { // Collection
                 if depth == 0 && val == 0x01 { // Application Collection
                     if usage_page == 0x01 && has_usage && (usage == 0x04 || usage == 0x05) {
-                        return true
+                        return u16(usage), true
                     }
                 }
                 depth += 1
@@ -125,7 +124,14 @@ hid_descriptor_is_gamepad :: proc "contextless" (desc: []u8) -> bool {
 
         i += 1 + data_len
     }
-    return false
+    return 0, false
+}
+
+// Returns true if a HID report descriptor defines a top-level Generic Desktop
+// Application collection for Joystick (0x04) or Gamepad (0x05).
+hid_descriptor_is_gamepad :: proc "contextless" (desc: []u8) -> bool {
+    _, ok := hid_descriptor_gamepad_usage(desc)
+    return ok
 }
 
 @(private)
@@ -374,10 +380,13 @@ poll_mouse :: proc(dev: ^Linux_Evdev_Device, state: ^Raw_Mouse_State, events: ^[
 // ----------------------------------------------------------------------------
 
 Linux_Handle :: struct {
-    kind:  Device_Kind,
-    model: Controller_Model,
-    evdev: Linux_Evdev_Device,
-    open:  bool,
+    kind:           Device_Kind,
+    model:          Controller_Model,
+    evdev:          Linux_Evdev_Device,
+    open:           bool,
+    hid_layout:     Generic_HID_Layout,
+    has_hid_layout: bool,
+    debug_enabled:  bool,
 }
 
 platform_enumerate_gamepads :: proc(allocator := context.allocator) -> []Platform_Device_Desc {
@@ -411,11 +420,6 @@ platform_enumerate_gamepads :: proc(allocator := context.allocator) -> []Platfor
         }
         vid := u16(info.vendor)
         pid := u16(info.product)
-        model, ok := is_dualshock_device(vid, pid)
-        if !ok {
-            linux.close(fd)
-            continue
-        }
 
         desc_size: i32
         rdesc: Hidraw_Report_Descriptor
@@ -433,22 +437,54 @@ platform_enumerate_gamepads :: proc(allocator := context.allocator) -> []Platfor
         if desc_rc < 0 || rdesc.size == 0 || rdesc.size > HID_MAX_DESCRIPTOR_SIZE {
             continue
         }
-        if !hid_descriptor_is_gamepad(rdesc.value[:rdesc.size]) {
+        gp_usage, is_gp := hid_descriptor_gamepad_usage(rdesc.value[:rdesc.size])
+        if !is_gp {
             continue
         }
 
-        default_name := "Sony DualShock 4 Wireless Controller" if model == .DualShock4 else "Sony DualSense Wireless Controller"
+        model, is_ds := is_dualshock_device(vid, pid)
+        if !is_ds {
+            model = .GenericHID
+        }
+
+        num_axes    := u32(6)
+        num_buttons := u32(14)
+        num_povs    := u32(1)
+        if model == .GenericHID {
+            layout: Generic_HID_Layout
+            if parse_hid_report_descriptor(rdesc.value[:rdesc.size], &layout) {
+                num_axes    = u32(layout.axis_count)
+                num_buttons = u32(layout.button_count)
+                num_povs    = u32(layout.hat_count)
+            } else {
+                num_axes    = 0
+                num_buttons = 0
+                num_povs    = 0
+            }
+        }
+
+        default_name := "Generic HID Gamepad"
+        switch model {
+        case .DualShock4: default_name = "Sony DualShock 4 Wireless Controller"
+        case .DualSense:  default_name = "Sony DualSense Wireless Controller"
+        case .GenericHID, .XInputPassthrough, .Unknown:
+        }
         disp_name := string(cstring(&name_buf[0])) if (name_rc >= 0 && name_buf[0] != 0) else default_name
         transport := DS4_Transport.Bluetooth if info.bustype == BUS_BLUETOOTH else DS4_Transport.USB
 
         append(&out, Platform_Device_Desc{
-            kind      = .Gamepad,
-            model     = model,
-            vid       = vid,
-            pid       = pid,
-            transport = transport,
-            name      = strings.clone(disp_name, allocator),
-            path      = strings.clone(path, allocator),
+            kind        = .Gamepad,
+            model       = model,
+            vid         = vid,
+            pid         = pid,
+            transport   = transport,
+            name        = strings.clone(disp_name, allocator),
+            path        = strings.clone(path, allocator),
+            usage_page  = 1,
+            usage       = gp_usage,
+            num_axes    = num_axes,
+            num_buttons = num_buttons,
+            num_povs    = num_povs,
         })
     }
 
@@ -485,6 +521,20 @@ platform_open_device :: proc(kind: Device_Kind, model: Controller_Model, path: s
             if dev, ok := open_hidraw_device(target_path, model); ok {
                 h.evdev = dev
                 h.open = true
+                if model == .GenericHID && h.evdev.fd >= 0 {
+                    desc_size: i32
+                    if linux.ioctl(h.evdev.fd, HIDIOCGRDESCSIZE, uintptr(&desc_size)) >= 0 &&
+                        desc_size > 0 && desc_size <= HID_MAX_DESCRIPTOR_SIZE {
+                        rdesc: Hidraw_Report_Descriptor
+                        rdesc.size = u32(desc_size)
+                        if linux.ioctl(h.evdev.fd, HIDIOCGRDESC, uintptr(&rdesc)) >= 0 &&
+                            rdesc.size > 0 && rdesc.size <= HID_MAX_DESCRIPTOR_SIZE {
+                            if parse_hid_report_descriptor(rdesc.value[:rdesc.size], &h.hid_layout) {
+                                h.has_hid_layout = true
+                            }
+                        }
+                    }
+                }
             }
         } else {
             if dev, ok := open_evdev_device(target_path, kind); ok {
@@ -533,9 +583,15 @@ platform_poll_gamepad :: proc(handle: Platform_Device_Handle, state: ^DualShock_
         n, err := linux.read(h.evdev.fd, buf[:])
         if err != .NONE || n <= 0 { break }
         switch h.model {
-        case .DualShock4: _ = parse_ds4_report(buf[:n], state)
-        case .DualSense:  _ = parse_dualsense_usb_report(buf[:n], state)
-        case .Unknown:
+        case .DualShock4:
+            _ = parse_ds4_report(buf[:n], state)
+        case .DualSense:
+            _ = parse_dualsense_report(buf[:n], state)
+        case .GenericHID:
+            if h.has_hid_layout {
+                _ = parse_generic_hid_report(&h.hid_layout, buf[:n], state)
+            }
+        case .XInputPassthrough, .Unknown:
         }
     }
 }
@@ -558,6 +614,167 @@ platform_is_device_connected :: proc(handle: Platform_Device_Handle) -> bool {
 
 platform_debug_log :: proc(msg: string) {}
 
+platform_set_debug_logging :: proc(enabled: bool) {}
+
 platform_set_event_notification :: proc(handle: Platform_Device_Handle, event_handle: rawptr) {}
 
 platform_signal_event :: proc(event_handle: rawptr) {}
+
+platform_open_control_panel :: proc(hwnd: rawptr) -> bool {
+    return false
+}
+
+@(private)
+linux_dik_key_name :: proc "contextless" (dik: u8) -> string {
+    switch dik {
+    case 0x01: return "Esc"
+    case 0x02: return "1"
+    case 0x03: return "2"
+    case 0x04: return "3"
+    case 0x05: return "4"
+    case 0x06: return "5"
+    case 0x07: return "6"
+    case 0x08: return "7"
+    case 0x09: return "8"
+    case 0x0A: return "9"
+    case 0x0B: return "0"
+    case 0x0C: return "-"
+    case 0x0D: return "="
+    case 0x0E: return "Backspace"
+    case 0x0F: return "Tab"
+    case 0x10: return "Q"
+    case 0x11: return "W"
+    case 0x12: return "E"
+    case 0x13: return "R"
+    case 0x14: return "T"
+    case 0x15: return "Y"
+    case 0x16: return "U"
+    case 0x17: return "I"
+    case 0x18: return "O"
+    case 0x19: return "P"
+    case 0x1A: return "["
+    case 0x1B: return "]"
+    case 0x1C: return "Enter"
+    case 0x1D: return "Ctrl"
+    case 0x1E: return "A"
+    case 0x1F: return "S"
+    case 0x20: return "D"
+    case 0x21: return "F"
+    case 0x22: return "G"
+    case 0x23: return "H"
+    case 0x24: return "J"
+    case 0x25: return "K"
+    case 0x26: return "L"
+    case 0x27: return ";"
+    case 0x28: return "'"
+    case 0x29: return "`"
+    case 0x2A: return "Shift"
+    case 0x2B: return "\\"
+    case 0x2C: return "Z"
+    case 0x2D: return "X"
+    case 0x2E: return "C"
+    case 0x2F: return "V"
+    case 0x30: return "B"
+    case 0x31: return "N"
+    case 0x32: return "M"
+    case 0x33: return ","
+    case 0x34: return "."
+    case 0x35: return "/"
+    case 0x36: return "Right Shift"
+    case 0x37: return "Num *"
+    case 0x38: return "Alt"
+    case 0x39: return "Space"
+    case 0x3A: return "Caps Lock"
+    case 0x3B: return "F1"
+    case 0x3C: return "F2"
+    case 0x3D: return "F3"
+    case 0x3E: return "F4"
+    case 0x3F: return "F5"
+    case 0x40: return "F6"
+    case 0x41: return "F7"
+    case 0x42: return "F8"
+    case 0x43: return "F9"
+    case 0x44: return "F10"
+    case 0x45: return "Num Lock"
+    case 0x46: return "Scroll Lock"
+    case 0x47: return "Num 7"
+    case 0x48: return "Num 8"
+    case 0x49: return "Num 9"
+    case 0x4A: return "Num -"
+    case 0x4B: return "Num 4"
+    case 0x4C: return "Num 5"
+    case 0x4D: return "Num 6"
+    case 0x4E: return "Num +"
+    case 0x4F: return "Num 1"
+    case 0x50: return "Num 2"
+    case 0x51: return "Num 3"
+    case 0x52: return "Num 0"
+    case 0x53: return "Num ."
+    case 0x57: return "F11"
+    case 0x58: return "F12"
+    case 0x90: return "Prev Track"
+    case 0x99: return "Next Track"
+    case 0x9C: return "Num Enter"
+    case 0x9D: return "Right Ctrl"
+    case 0xA0: return "Mute"
+    case 0xA2: return "Play/Pause"
+    case 0xA4: return "Media Stop"
+    case 0xAE: return "Volume Down"
+    case 0xB0: return "Volume Up"
+    case 0xB5: return "Num /"
+    case 0xB7: return "Print Screen"
+    case 0xB8: return "Right Alt"
+    case 0xC5: return "Pause"
+    case 0xC7: return "Home"
+    case 0xC8: return "Up"
+    case 0xC9: return "Page Up"
+    case 0xCB: return "Left"
+    case 0xCD: return "Right"
+    case 0xCF: return "End"
+    case 0xD0: return "Down"
+    case 0xD1: return "Page Down"
+    case 0xD2: return "Insert"
+    case 0xD3: return "Delete"
+    case 0xDB: return "Left Win"
+    case 0xDC: return "Right Win"
+    case 0xDD: return "Apps"
+    case:      return ""
+    }
+}
+
+platform_get_key_name :: proc(dik: u8, buf: []u16) -> int {
+    if len(buf) == 0 {
+        return 0
+    }
+    name := linux_dik_key_name(dik)
+    max_copy := min(len(name), len(buf) - 1)
+    for i in 0 ..< max_copy {
+        buf[i] = u16(name[i])
+    }
+    buf[max_copy] = 0
+    return max_copy
+}
+
+platform_get_key_scancode :: proc(dik: u8) -> u32 {
+    return u32(dik)
+}
+
+platform_register_com_server :: proc() -> i32 {
+    return 0
+}
+
+platform_unregister_com_server :: proc() -> i32 {
+    return 0
+}
+
+platform_set_cooperative_level :: proc(handle: Platform_Device_Handle, hwnd: rawptr, flags: u32) -> bool {
+    return true
+}
+
+platform_tick_ms :: proc() -> u32 {
+    ts, err := linux.clock_gettime(.MONOTONIC)
+    if err != .NONE {
+        return 0
+    }
+    return u32(u64(ts.time_sec)*1000 + u64(ts.time_nsec)/1_000_000)
+}

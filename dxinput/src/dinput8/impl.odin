@@ -7,7 +7,7 @@ import "core:sync"
 import b "../backend"
 
 // ============================================================================
-// Private COM object implementations (thread-safe atomic refcounting)
+// Private COM object implementations (thread-safe atomic refcounting + locking)
 // ============================================================================
 
 @(private)
@@ -20,6 +20,8 @@ DEFAULT_RANGE_MAX :: LONG(65535)
 DEFAULT_DEADZONE :: DWORD(0)
 @(private)
 DEFAULT_SATURATION :: DWORD(10000)
+@(private)
+DIGDD_FLUSH_ALL :: DWORD(0xFFFFFFFF)
 
 @(private)
 DirectInput8_Impl :: struct {
@@ -50,6 +52,7 @@ di8_from_jc :: #force_inline proc "contextless" (p: ^IDirectInputJoyConfig8) -> 
 DirectInputDevice8_Impl :: struct {
     iface_a:          IDirectInputDevice8A,
     iface_w:          IDirectInputDevice8W,
+    lock:             sync.Mutex,
     ref_count:        i32,
     parent:           ^DirectInput8_Impl,
     guid:             GUID,
@@ -60,29 +63,26 @@ DirectInputDevice8_Impl :: struct {
     joystick_id:      DWORD,
     device_path:      string,
     plat_handle:      b.Platform_Device_Handle,
+    num_axes:         u32,
+    num_buttons:      u32,
+    num_povs:         u32,
+    has_ff:           bool,
 
     acquired:         bool,
     coop_flags:       DWORD,
     hwnd:             HWND,
     event_handle:     HANDLE,
     data_format:      Compiled_Data_Format,
-    buffer_size:      DWORD,
-    axis_mode:        DWORD,
-    range_min:        LONG,
-    range_max:        LONG,
-    deadzone:         DWORD,
-    saturation:       DWORD,
-    ff_gain:          DWORD,
-    ff_actuators:     bool,
+    props:            Device_Properties,
+    ff:               FF_Engine,
     sequence:         DWORD,
+    buffer_overflow:  bool,
 
     kbd_state:        b.Raw_Keyboard_State,
     mouse_state:      b.Raw_Mouse_State,
     ds_state:         b.DualShock_State,
-    last_ds4_usb_out: [32]u8,
-    last_ds4_bt_out:  [78]u8,
-    last_ds5_out:     [48]u8,
-    ds4_out_len:      int,
+    prev_poll_ds:     b.DualShock_State,
+    has_prev_poll_ds: bool,
     events:           [dynamic]DIDEVICEOBJECTDATA,
 }
 
@@ -101,10 +101,7 @@ DirectInputEffect_Impl :: struct {
     iface:     IDirectInputEffect,
     ref_count: i32,
     device:    ^DirectInputDevice8_Impl,
-    guid:      GUID,
-    gain:      DWORD, // 0..10000
-    magnitude: DWORD, // 0..10000
-    playing:   bool,
+    state:     FF_Playback_State,
 }
 
 @(private)
@@ -140,25 +137,69 @@ copy_utf16_name :: proc "contextless" (dst: []WCHAR, src: string) {
 }
 
 @(private)
-device_names :: proc "contextless" (kind: b.Device_Kind, ds_model: b.Controller_Model) -> (inst_name, prod_name: string, dev_type: DWORD) {
+ascii_eq_ci :: proc "contextless" (a: string, b_str: string) -> bool {
+    if len(a) != len(b_str) {
+        return false
+    }
+    for i in 0 ..< len(a) {
+        ca := a[i]
+        cb := b_str[i]
+        if ca >= 'A' && ca <= 'Z' { ca += 32 }
+        if cb >= 'A' && cb <= 'Z' { cb += 32 }
+        if ca != cb { return false }
+    }
+    return true
+}
+
+@(private)
+wstr_to_utf8_temp :: proc(s: LPCWSTR) -> string {
+    if s == nil {
+        return ""
+    }
+    n := 0
+    for s[n] != 0 && n < MAX_PATH {
+        n += 1
+    }
+    buf := make([]u8, n, context.temp_allocator)
+    for i in 0 ..< n {
+        c := s[i]
+        buf[i] = u8(c) if c < 0x80 else '?'
+    }
+    return string(buf)
+}
+
+@(private)
+cstr_to_str_temp :: proc(s: LPCSTR) -> string {
+    if s == nil {
+        return ""
+    }
+    return string(s)
+}
+
+@(private)
+device_names :: proc "contextless" (kind: b.Device_Kind, ds_model: b.Controller_Model) -> (inst_name, prod_name, type_name: string, dev_type: DWORD) {
     switch kind {
     case .Keyboard:
-        return "Keyboard", "dinput8-odin Keyboard", DI8DEVTYPE_KEYBOARD | (DI8DEVTYPEKEYBOARD_PCENH << 8)
+        return "Keyboard", "dinput8-odin Keyboard", "KEYBOARD", DI8DEVTYPE_KEYBOARD | (DI8DEVTYPEKEYBOARD_PCENH << 8)
     case .Mouse:
-        return "Mouse", "dinput8-odin Mouse", DI8DEVTYPE_MOUSE | (DI8DEVTYPEMOUSE_TRADITIONAL << 8)
+        return "Mouse", "dinput8-odin Mouse", "MOUSE", DI8DEVTYPE_MOUSE | (DI8DEVTYPEMOUSE_TRADITIONAL << 8)
     case .Gamepad:
         switch ds_model {
         case .DualShock4:
-            return "DualShock 4", "Sony DualShock 4 Wireless Controller", DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
+            return "DualShock 4", "Sony DualShock 4 Wireless Controller", "VID_054C&PID_09CC", DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
         case .DualSense:
-            return "DualSense", "Sony DualSense Wireless Controller", DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
+            return "DualSense", "Sony DualSense Wireless Controller", "VID_054C&PID_0CE6", DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
+        case .GenericHID:
+            return "HID Gamepad", "Generic HID Gamepad", "GENERIC_HID_GAMEPAD", DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
+        case .XInputPassthrough:
+            return "XInput Controller", "XInput Compatible Controller", "XINPUT_GAMEPAD", DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
         case .Unknown:
-            return "Gamepad", "dinput8-odin Gamepad", DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
+            return "Gamepad", "dinput8-odin Gamepad", "GENERIC_HID_GAMEPAD", DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
         }
     case .Unknown:
-        return "Unknown Device", "dinput8-odin Device", DI8DEVTYPE_DEVICE
+        return "Unknown Device", "dinput8-odin Device", "", DI8DEVTYPE_DEVICE
     }
-    return "Unknown Device", "dinput8-odin Device", DI8DEVTYPE_DEVICE
+    return "Unknown Device", "dinput8-odin Device", "", DI8DEVTYPE_DEVICE
 }
 
 @(private)
@@ -174,7 +215,14 @@ device_hid_usage :: proc "contextless" (kind: b.Device_Kind) -> (usage_page: WOR
 
 @(private)
 gamepad_instance_guid :: proc "contextless" (model: b.Controller_Model, model_index: u16) -> GUID {
-    g := GUID_DualShock4 if model == .DualShock4 else GUID_DualSense
+    g: GUID
+    switch model {
+    case .DualShock4:        g = GUID_DualShock4
+    case .DualSense:         g = GUID_DualSense
+    case .GenericHID:        g = GUID_GenericGamepad
+    case .XInputPassthrough: g = GUID_GenericGamepad
+    case .Unknown:           g = GUID_GenericGamepad
+    }
     g.Data2 = model_index
     return g
 }
@@ -189,30 +237,37 @@ parse_gamepad_instance_guid :: proc "contextless" (guid: GUID) -> (model: b.Cont
     if base == GUID_DualSense {
         return .DualSense, int(guid.Data2), true
     }
+    if base == GUID_GenericGamepad {
+        return .GenericHID, int(guid.Data2), true
+    }
     return .Unknown, 0, false
 }
 
 @(private)
 gamepad_product_guid :: proc "contextless" (fallback: GUID, kind: b.Device_Kind, ds_model: b.Controller_Model) -> GUID {
     if kind == .Gamepad {
-        if ds_model == .DualShock4 {
-            return GUID_DualShock4
-        }
-        if ds_model == .DualSense {
-            return GUID_DualSense
+        switch ds_model {
+        case .DualShock4:        return GUID_DualShock4
+        case .DualSense:         return GUID_DualSense
+        case .GenericHID:        return GUID_GenericGamepad
+        case .XInputPassthrough: return GUID_GenericGamepad
+        case .Unknown:
         }
     }
     return fallback
 }
 
 @(private)
-fill_device_instance_a :: proc "contextless" (guid: GUID, kind: b.Device_Kind, ds_model: b.Controller_Model, out: ^DIDEVICEINSTANCEA) {
+fill_device_instance_a :: proc "contextless" (guid: GUID, kind: b.Device_Kind, ds_model: b.Controller_Model, out: ^DIDEVICEINSTANCEA, custom_name := "") {
     sz := out.dwSize
     out^ = {}
     out.dwSize = sz if sz > 0 else size_of(DIDEVICEINSTANCEA)
     out.guidInstance = guid
     out.guidProduct = gamepad_product_guid(guid, kind, ds_model)
-    iname, pname, dtype := device_names(kind, ds_model)
+    iname, pname, _, dtype := device_names(kind, ds_model)
+    if len(custom_name) > 0 {
+        pname = custom_name
+    }
     out.dwDevType = dtype
     out.wUsagePage, out.wUsage = device_hid_usage(kind)
     copy_ascii_name(out.tszInstanceName[:], iname)
@@ -220,13 +275,16 @@ fill_device_instance_a :: proc "contextless" (guid: GUID, kind: b.Device_Kind, d
 }
 
 @(private)
-fill_device_instance_w :: proc "contextless" (guid: GUID, kind: b.Device_Kind, ds_model: b.Controller_Model, out: ^DIDEVICEINSTANCEW) {
+fill_device_instance_w :: proc "contextless" (guid: GUID, kind: b.Device_Kind, ds_model: b.Controller_Model, out: ^DIDEVICEINSTANCEW, custom_name := "") {
     sz := out.dwSize
     out^ = {}
     out.dwSize = sz if sz > 0 else size_of(DIDEVICEINSTANCEW)
     out.guidInstance = guid
     out.guidProduct = gamepad_product_guid(guid, kind, ds_model)
-    iname, pname, dtype := device_names(kind, ds_model)
+    iname, pname, _, dtype := device_names(kind, ds_model)
+    if len(custom_name) > 0 {
+        pname = custom_name
+    }
     out.dwDevType = dtype
     out.wUsagePage, out.wUsage = device_hid_usage(kind)
     copy_utf16_name(out.tszInstanceName[:], iname)
@@ -235,26 +293,30 @@ fill_device_instance_w :: proc "contextless" (guid: GUID, kind: b.Device_Kind, d
 
 @(private)
 Gamepad_Axis_Desc :: struct {
-    guid: GUID,
-    ofs:  DWORD,
-    name: string,
+    guid:  GUID,
+    ofs:   DWORD,
+    usage: WORD,
+    name:  string,
 }
 
 @(private)
-g_gamepad_axes := [6]Gamepad_Axis_Desc{
-    {GUID_XAxis,  0,  "Left Stick X"},
-    {GUID_YAxis,  4,  "Left Stick Y"},
-    {GUID_ZAxis,  8,  "Right Stick X"},
-    {GUID_RzAxis, 16, "Right Stick Y"},
-    {GUID_RxAxis, 12, "L2 Trigger"},
-    {GUID_RyAxis, 20, "R2 Trigger"},
+g_gamepad_axes := [8]Gamepad_Axis_Desc{
+    {GUID_XAxis,  0,  0x30, "Left Stick X"},
+    {GUID_YAxis,  4,  0x31, "Left Stick Y"},
+    {GUID_ZAxis,  8,  0x32, "Right Stick X"},
+    {GUID_RxAxis, 12, 0x33, "L2 Trigger"},
+    {GUID_RyAxis, 16, 0x34, "R2 Trigger"},
+    {GUID_RzAxis, 20, 0x35, "Right Stick Y"},
+    {GUID_Slider, 24, 0x36, "Slider 0"},
+    {GUID_Slider, 28, 0x37, "Slider 1"},
 }
 
+// Note: standard DIJOYSTATE2 offsets: lX=0, lY=4, lZ=8, lRx=12, lRy=16, lRz=20, rglSlider[0]=24, rglSlider[1]=28, rgdwPOV[0..3]=32..47, rgbButtons[0..127]=48..175
 @(private)
 g_mouse_axes := [3]Gamepad_Axis_Desc{
-    {GUID_XAxis, 0, "X Axis"},
-    {GUID_YAxis, 4, "Y Axis"},
-    {GUID_ZAxis, 8, "Wheel"},
+    {GUID_XAxis, 0, 0x30, "X Axis"},
+    {GUID_YAxis, 4, 0x31, "Y Axis"},
+    {GUID_ZAxis, 8, 0x38, "Wheel"},
 }
 
 @(private)
@@ -263,6 +325,29 @@ g_ds4_button_names := [14]string{
     "L1", "R1", "L2", "R2",
     "Share", "Options", "L3", "R3",
     "PS", "Touchpad",
+}
+
+@(private)
+g_kbd_enum_diks := [?]BYTE{
+    DIK_ESCAPE, DIK_1, DIK_2, DIK_3, DIK_4, DIK_5, DIK_6, DIK_7, DIK_8, DIK_9, DIK_0,
+    DIK_MINUS, DIK_EQUALS, DIK_BACK, DIK_TAB,
+    DIK_Q, DIK_W, DIK_E, DIK_R, DIK_T, DIK_Y, DIK_U, DIK_I, DIK_O, DIK_P,
+    DIK_LBRACKET, DIK_RBRACKET, DIK_RETURN, DIK_LCONTROL,
+    DIK_A, DIK_S, DIK_D, DIK_F, DIK_G, DIK_H, DIK_J, DIK_K, DIK_L,
+    DIK_SEMICOLON, DIK_APOSTROPHE, DIK_GRAVE, DIK_LSHIFT, DIK_BACKSLASH,
+    DIK_Z, DIK_X, DIK_C, DIK_V, DIK_B, DIK_N, DIK_M,
+    DIK_COMMA, DIK_PERIOD, DIK_SLASH, DIK_RSHIFT, DIK_MULTIPLY, DIK_LMENU, DIK_SPACE, DIK_CAPITAL,
+    DIK_F1, DIK_F2, DIK_F3, DIK_F4, DIK_F5, DIK_F6, DIK_F7, DIK_F8, DIK_F9, DIK_F10,
+    DIK_NUMLOCK, DIK_SCROLL,
+    DIK_NUMPAD7, DIK_NUMPAD8, DIK_NUMPAD9, DIK_SUBTRACT,
+    DIK_NUMPAD4, DIK_NUMPAD5, DIK_NUMPAD6, DIK_ADD,
+    DIK_NUMPAD1, DIK_NUMPAD2, DIK_NUMPAD3, DIK_NUMPAD0, DIK_DECIMAL,
+    DIK_F11, DIK_F12,
+    DIK_PREVTRACK, DIK_NEXTTRACK, DIK_NUMPADENTER, DIK_RCONTROL,
+    DIK_MUTE, DIK_PLAYPAUSE, DIK_MEDIASTOP, DIK_VOLUMEDOWN, DIK_VOLUMEUP,
+    DIK_DIVIDE, DIK_SYSRQ, DIK_RMENU, DIK_PAUSE,
+    DIK_HOME, DIK_UP, DIK_PRIOR, DIK_LEFT, DIK_RIGHT, DIK_END, DIK_DOWN, DIK_NEXT,
+    DIK_INSERT, DIK_DELETE, DIK_LWIN, DIK_RWIN, DIK_APPS,
 }
 
 // ============================================================================
@@ -450,68 +535,127 @@ new_class_factory :: proc() -> ^IClassFactory {
 }
 
 @(private)
-resolve_device_guid :: proc(guid: GUID) -> (kind: b.Device_Kind, model: b.Controller_Model, vid, pid: u16, joystick_id: DWORD, path: string, ok: bool) {
+Resolved_Device_Info :: struct {
+    kind:        b.Device_Kind,
+    model:       b.Controller_Model,
+    vid:         u16,
+    pid:         u16,
+    joystick_id: DWORD,
+    path:        string,
+    num_axes:    u32,
+    num_buttons: u32,
+    num_povs:    u32,
+    has_ff:      bool,
+}
+
+@(private)
+resolve_device_guid :: proc(guid: GUID) -> (info: Resolved_Device_Info, ok: bool) {
     if guid == GUID_SysKeyboard {
-        return .Keyboard, .Unknown, 0, 0, 0, "", true
+        return Resolved_Device_Info{kind = .Keyboard, num_buttons = u32(len(g_kbd_enum_diks))}, true
     } else if guid == GUID_SysMouse {
-        return .Mouse, .Unknown, 0, 0, 0, "", true
+        return Resolved_Device_Info{kind = .Mouse, num_axes = 3, num_buttons = 8}, true
     } else if pad_model, model_index, is_pad := parse_gamepad_instance_guid(guid); is_pad {
         pads := b.enumerate_gamepads(context.temp_allocator)
         seen := 0
         for p, global_idx in pads {
-            if p.model == pad_model {
+            matches := (p.model == pad_model) || (pad_model == .GenericHID && p.model == .XInputPassthrough)
+            if matches {
                 if seen == model_index {
-                    return .Gamepad, pad_model, p.vid, p.pid, DWORD(global_idx), strings.clone(p.path), true
+                    axes := p.num_axes if p.num_axes > 0 else 6
+                    btns := p.num_buttons if p.num_buttons > 0 else 14
+                    povs := p.num_povs if p.num_povs > 0 else 1
+                    ff := p.has_ff || p.model == .DualShock4 || p.model == .DualSense
+                    return Resolved_Device_Info{
+                        kind        = .Gamepad,
+                        model       = p.model,
+                        vid         = p.vid,
+                        pid         = p.pid,
+                        joystick_id = DWORD(global_idx),
+                        path        = strings.clone(p.path),
+                        num_axes    = axes,
+                        num_buttons = btns,
+                        num_povs    = povs,
+                        has_ff      = ff,
+                    }, true
                 }
                 seen += 1
             }
         }
         // Preserve virtual fallback for index 0 when no hardware pad of that model is attached
         // (used by synthetic report-injection tests); reject out-of-range indices.
-        if model_index == 0 && seen == 0 {
-            default_pid := b.DS4_PID_V2 if pad_model == .DualShock4 else b.DUALSENSE_PID
-            return .Gamepad, pad_model, b.SONY_VENDOR_ID, default_pid, 0, "", true
+        if model_index == 0 && seen == 0 && (pad_model == .DualShock4 || pad_model == .DualSense || pad_model == .GenericHID) {
+            default_pid := u16(0)
+            switch pad_model {
+            case .DualShock4:        default_pid = b.DS4_PID_V2
+            case .DualSense:         default_pid = b.DUALSENSE_PID
+            case .GenericHID:        default_pid = 0xBEEF
+            case .XInputPassthrough: default_pid = 0x028E
+            case .Unknown:
+            }
+            return Resolved_Device_Info{
+                kind        = .Gamepad,
+                model       = pad_model,
+                vid         = b.SONY_VENDOR_ID if pad_model != .GenericHID else 0x0000,
+                pid         = default_pid,
+                joystick_id = 0,
+                path        = "",
+                num_axes    = 6 if pad_model != .GenericHID else 8,
+                num_buttons = 14 if pad_model != .GenericHID else 32,
+                num_povs    = 1,
+                has_ff      = pad_model == .DualShock4 || pad_model == .DualSense,
+            }, true
         }
-        return .Unknown, .Unknown, 0, 0, 0, "", false
+        return {}, false
     }
-    return .Unknown, .Unknown, 0, 0, 0, "", false
+    return {}, false
+}
+
+@(private)
+init_device_from_info :: proc(dev: ^DirectInputDevice8_Impl, guid: GUID, info: Resolved_Device_Info) {
+    dev.guid        = guid
+    dev.kind        = info.kind
+    dev.ds_model    = info.model
+    dev.vid         = info.vid
+    dev.pid         = info.pid
+    dev.joystick_id = info.joystick_id
+    dev.device_path = info.path
+    dev.num_axes    = info.num_axes
+    dev.num_buttons = info.num_buttons
+    dev.num_povs    = info.num_povs
+    dev.has_ff      = info.has_ff
+
+    iname, pname, tname, _ := device_names(info.kind, info.model)
+    props_init(&dev.props, info.kind, iname, pname, tname)
+    ff_engine_init(&dev.ff)
+
+    if info.kind == .Gamepad {
+        dev.ds_state.model    = info.model
+        dev.ds_state.left_x   = 128
+        dev.ds_state.left_y   = 128
+        dev.ds_state.right_x  = 128
+        dev.ds_state.right_y  = 128
+        dev.ds_state.dpad_hat = 8 // neutral
+        dev.ds_state.povs     = {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF}
+        dev.ds_state.num_buttons = u8(min(info.num_buttons, 128))
+        dev.prev_poll_ds      = dev.ds_state
+        dev.has_prev_poll_ds  = true
+    }
 }
 
 @(private)
 create_device_impl :: proc(parent: ^DirectInput8_Impl, guid: GUID) -> (^DirectInputDevice8_Impl, HRESULT) {
-    kind, model, vid, pid, joystick_id, path, ok := resolve_device_guid(guid)
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    info, ok := resolve_device_guid(guid)
     if !ok {
         return nil, DIERR_DEVICENOTREG
     }
     dev := new(DirectInputDevice8_Impl)
     dev.iface_a.lpVtbl = &g_dev8a_vtbl
     dev.iface_w.lpVtbl = &g_dev8w_vtbl
-    dev.ref_count    = 1
-    dev.parent       = parent
-    dev.guid         = guid
-    dev.kind         = kind
-    dev.ds_model     = model
-    dev.vid          = vid
-    dev.pid          = pid
-    dev.joystick_id  = joystick_id
-    dev.device_path  = path
-    dev.buffer_size  = DEFAULT_BUFFER_SIZE
-    dev.axis_mode    = DIPROPAXISMODE_REL if kind == .Mouse else DIPROPAXISMODE_ABS
-    dev.range_min    = DEFAULT_RANGE_MIN
-    dev.range_max    = DEFAULT_RANGE_MAX
-    dev.deadzone     = DEFAULT_DEADZONE
-    dev.saturation   = DEFAULT_SATURATION
-    dev.ff_gain      = 10000
-    dev.ff_actuators = true
-    dev.events       = make([dynamic]DIDEVICEOBJECTDATA)
-    if kind == .Gamepad {
-        dev.ds_state.model    = model
-        dev.ds_state.left_x   = 128
-        dev.ds_state.left_y   = 128
-        dev.ds_state.right_x  = 128
-        dev.ds_state.right_y  = 128
-        dev.ds_state.dpad_hat = 8 // neutral
-    }
+    dev.ref_count = 1
+    dev.parent    = parent
+    dev.events    = make([dynamic]DIDEVICEOBJECTDATA)
+    init_device_from_info(dev, guid, info)
     sync.atomic_add(&parent.ref_count, 1)
     sync.atomic_add(&g_live_objects, 1)
     return dev, DI_OK
@@ -671,8 +815,12 @@ di8w_create_device :: proc "stdcall" (this: ^IDirectInput8W, rguid: REFGUID, out
 }
 
 @(private)
-enum_dev_matches :: proc "contextless" (dwDevType, cls, typ: DWORD, kind: b.Device_Kind) -> bool {
+enum_dev_matches :: proc "contextless" (dwDevType, cls, typ, subtype: DWORD, kind: b.Device_Kind) -> bool {
     req := dwDevType & 0xFF
+    req_sub := (dwDevType >> 8) & 0xFF
+    if req_sub != 0 && req != DI8DEVCLASS_ALL && req_sub != subtype {
+        return false
+    }
     if req == DI8DEVCLASS_ALL || req == cls || req == typ {
         return true
     }
@@ -683,58 +831,100 @@ enum_dev_matches :: proc "contextless" (dwDevType, cls, typ: DWORD, kind: b.Devi
 }
 
 @(private)
-di8a_enum_devices :: proc "stdcall" (this: ^IDirectInput8A, dwDevType: DWORD, cb: DIENUMDEVICESCALLBACKA, pvRef: LPVOID, dwFlags: DWORD) -> HRESULT {
-    context = runtime.default_context()
-    dbg_log_hex2("EnumDevicesA called devType=", dwDevType, " flags=", dwFlags)
-    if cb == nil { return E_POINTER }
+Enum_Entry :: struct {
+    guid:   GUID,
+    kind:   b.Device_Kind,
+    model:  b.Controller_Model,
+    name:   string,
+    has_ff: bool,
+}
 
+@(private)
+collect_enum_entries :: proc(dwDevType, dwFlags: DWORD, allocator := context.temp_allocator) -> []Enum_Entry {
     attached_only := (dwFlags & DIEDFL_ATTACHEDONLY) != 0
     ff_only := (dwFlags & DIEDFL_FORCEFEEDBACK) != 0
+    include_phantoms := (dwFlags & DIEDFL_INCLUDEPHANTOMS) != 0
+
+    out := make([dynamic]Enum_Entry, 0, 8, allocator)
 
     if !ff_only {
-        sys_candidates := [2]struct{ guid: GUID, kind: b.Device_Kind, cls: DWORD, typ: DWORD }{
-            {GUID_SysKeyboard, .Keyboard, DI8DEVCLASS_KEYBOARD, DI8DEVTYPE_KEYBOARD},
-            {GUID_SysMouse,    .Mouse,    DI8DEVCLASS_POINTER,  DI8DEVTYPE_MOUSE},
+        if enum_dev_matches(dwDevType, DI8DEVCLASS_KEYBOARD, DI8DEVTYPE_KEYBOARD, DI8DEVTYPEKEYBOARD_PCENH, .Keyboard) {
+            append(&out, Enum_Entry{guid = GUID_SysKeyboard, kind = .Keyboard, model = .Unknown})
         }
-        for c in sys_candidates {
-            if enum_dev_matches(dwDevType, c.cls, c.typ, c.kind) {
-                inst: DIDEVICEINSTANCEA
-                fill_device_instance_a(c.guid, c.kind, .Unknown, &inst)
-                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
-            }
+        if enum_dev_matches(dwDevType, DI8DEVCLASS_POINTER, DI8DEVTYPE_MOUSE, DI8DEVTYPEMOUSE_TRADITIONAL, .Mouse) {
+            append(&out, Enum_Entry{guid = GUID_SysMouse, kind = .Mouse, model = .Unknown})
         }
     }
 
-    if enum_dev_matches(dwDevType, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD, .Gamepad) {
-        if attached_only {
-            pads := b.enumerate_gamepads(context.temp_allocator)
+    if enum_dev_matches(dwDevType, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD, DI8DEVTYPEGAMEPAD_STANDARD, .Gamepad) {
+        if attached_only && !include_phantoms {
+            pads := b.enumerate_gamepads(allocator)
             ds4_idx := u16(0)
             ds5_idx := u16(0)
+            gen_idx := u16(0)
             for p in pads {
+                has_ff := p.has_ff || p.model == .DualShock4 || p.model == .DualSense
+                if ff_only && !has_ff {
+                    continue
+                }
                 idx: u16
-                if p.model == .DualShock4 {
+                switch p.model {
+                case .DualShock4:
                     idx = ds4_idx
                     ds4_idx += 1
-                } else {
+                case .DualSense:
                     idx = ds5_idx
                     ds5_idx += 1
+                case .GenericHID, .XInputPassthrough, .Unknown:
+                    idx = gen_idx
+                    gen_idx += 1
                 }
-                guid := gamepad_instance_guid(p.model, idx)
-                inst: DIDEVICEINSTANCEA
-                fill_device_instance_a(guid, .Gamepad, p.model, &inst)
-                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+                append(&out, Enum_Entry{
+                    guid   = gamepad_instance_guid(p.model, idx),
+                    kind   = .Gamepad,
+                    model  = p.model,
+                    name   = p.name,
+                    has_ff = has_ff,
+                })
             }
         } else {
-            pad_candidates := [2]struct{ guid: GUID, model: b.Controller_Model }{
-                {GUID_DualShock4, .DualShock4},
-                {GUID_DualSense,  .DualSense},
-            }
-            for c in pad_candidates {
-                inst: DIDEVICEINSTANCEA
-                fill_device_instance_a(c.guid, .Gamepad, c.model, &inst)
-                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+            append(&out, Enum_Entry{guid = GUID_DualShock4, kind = .Gamepad, model = .DualShock4, has_ff = true})
+            append(&out, Enum_Entry{guid = GUID_DualSense, kind = .Gamepad, model = .DualSense, has_ff = true})
+            if include_phantoms {
+                pads := b.enumerate_gamepads(allocator)
+                gen_idx := u16(0)
+                for p in pads {
+                    if p.model == .GenericHID {
+                        has_ff := p.has_ff
+                        if !ff_only || has_ff {
+                            append(&out, Enum_Entry{
+                                guid   = gamepad_instance_guid(.GenericHID, gen_idx),
+                                kind   = .Gamepad,
+                                model  = .GenericHID,
+                                name   = p.name,
+                                has_ff = has_ff,
+                            })
+                        }
+                        gen_idx += 1
+                    }
+                }
             }
         }
+    }
+    return out[:]
+}
+
+@(private)
+di8a_enum_devices :: proc "stdcall" (this: ^IDirectInput8A, dwDevType: DWORD, cb: DIENUMDEVICESCALLBACKA, pvRef: LPVOID, dwFlags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    dbg_log_hex2("EnumDevicesA called devType=", dwDevType, " flags=", dwFlags)
+    if cb == nil { return E_POINTER }
+    entries := collect_enum_entries(dwDevType, dwFlags, context.temp_allocator)
+    for e in entries {
+        inst: DIDEVICEINSTANCEA
+        fill_device_instance_a(e.guid, e.kind, e.model, &inst, e.name)
+        if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
     }
     return DI_OK
 }
@@ -742,56 +932,14 @@ di8a_enum_devices :: proc "stdcall" (this: ^IDirectInput8A, dwDevType: DWORD, cb
 @(private)
 di8w_enum_devices :: proc "stdcall" (this: ^IDirectInput8W, dwDevType: DWORD, cb: DIENUMDEVICESCALLBACKW, pvRef: LPVOID, dwFlags: DWORD) -> HRESULT {
     context = runtime.default_context()
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     dbg_log_hex2("EnumDevicesW called devType=", dwDevType, " flags=", dwFlags)
     if cb == nil { return E_POINTER }
-
-    attached_only := (dwFlags & DIEDFL_ATTACHEDONLY) != 0
-    ff_only := (dwFlags & DIEDFL_FORCEFEEDBACK) != 0
-
-    if !ff_only {
-        sys_candidates := [2]struct{ guid: GUID, kind: b.Device_Kind, cls: DWORD, typ: DWORD }{
-            {GUID_SysKeyboard, .Keyboard, DI8DEVCLASS_KEYBOARD, DI8DEVTYPE_KEYBOARD},
-            {GUID_SysMouse,    .Mouse,    DI8DEVCLASS_POINTER,  DI8DEVTYPE_MOUSE},
-        }
-        for c in sys_candidates {
-            if enum_dev_matches(dwDevType, c.cls, c.typ, c.kind) {
-                inst: DIDEVICEINSTANCEW
-                fill_device_instance_w(c.guid, c.kind, .Unknown, &inst)
-                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
-            }
-        }
-    }
-
-    if enum_dev_matches(dwDevType, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD, .Gamepad) {
-        if attached_only {
-            pads := b.enumerate_gamepads(context.temp_allocator)
-            ds4_idx := u16(0)
-            ds5_idx := u16(0)
-            for p in pads {
-                idx: u16
-                if p.model == .DualShock4 {
-                    idx = ds4_idx
-                    ds4_idx += 1
-                } else {
-                    idx = ds5_idx
-                    ds5_idx += 1
-                }
-                guid := gamepad_instance_guid(p.model, idx)
-                inst: DIDEVICEINSTANCEW
-                fill_device_instance_w(guid, .Gamepad, p.model, &inst)
-                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
-            }
-        } else {
-            pad_candidates := [2]struct{ guid: GUID, model: b.Controller_Model }{
-                {GUID_DualShock4, .DualShock4},
-                {GUID_DualSense,  .DualSense},
-            }
-            for c in pad_candidates {
-                inst: DIDEVICEINSTANCEW
-                fill_device_instance_w(c.guid, .Gamepad, c.model, &inst)
-                if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
-            }
-        }
+    entries := collect_enum_entries(dwDevType, dwFlags, context.temp_allocator)
+    for e in entries {
+        inst: DIDEVICEINSTANCEW
+        fill_device_instance_w(e.guid, e.kind, e.model, &inst, e.name)
+        if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
     }
     return DI_OK
 }
@@ -799,6 +947,7 @@ di8w_enum_devices :: proc "stdcall" (this: ^IDirectInput8W, dwDevType: DWORD, cb
 @(private)
 di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
     context = runtime.default_context()
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     if rguid == nil {
         b.platform_debug_log("IDirectInput8::GetDeviceStatus -> E_POINTER")
         return E_POINTER
@@ -812,7 +961,7 @@ di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
         pads := b.enumerate_gamepads(context.temp_allocator)
         count := 0
         for p in pads {
-            if p.model == pad_model {
+            if p.model == pad_model || (pad_model == .GenericHID && p.model == .XInputPassthrough) {
                 count += 1
             }
         }
@@ -823,8 +972,8 @@ di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
 
 @(private) di8a_get_device_status :: proc "stdcall" (this: ^IDirectInput8A, rguid: REFGUID) -> HRESULT { return di8_get_device_status(rguid) }
 @(private) di8w_get_device_status :: proc "stdcall" (this: ^IDirectInput8W, rguid: REFGUID) -> HRESULT { return di8_get_device_status(rguid) }
-@(private) di8a_run_control_panel :: proc "stdcall" (this: ^IDirectInput8A, hwnd: HWND, flags: DWORD) -> HRESULT { return DI_OK }
-@(private) di8w_run_control_panel :: proc "stdcall" (this: ^IDirectInput8W, hwnd: HWND, flags: DWORD) -> HRESULT { return DI_OK }
+@(private) di8a_run_control_panel :: proc "stdcall" (this: ^IDirectInput8A, hwnd: HWND, flags: DWORD) -> HRESULT { context = runtime.default_context(); _ = b.platform_open_control_panel(hwnd); return DI_OK }
+@(private) di8w_run_control_panel :: proc "stdcall" (this: ^IDirectInput8W, hwnd: HWND, flags: DWORD) -> HRESULT { context = runtime.default_context(); _ = b.platform_open_control_panel(hwnd); return DI_OK }
 
 @(private)
 di8_initialize :: proc "stdcall" (self: ^DirectInput8_Impl, ver: DWORD) -> HRESULT {
@@ -836,207 +985,260 @@ di8_initialize :: proc "stdcall" (self: ^DirectInput8_Impl, ver: DWORD) -> HRESU
     return DI_OK
 }
 
-@(private) di8a_initialize :: proc "stdcall" (this: ^IDirectInput8A, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_a(this), ver) }
-@(private) di8w_initialize :: proc "stdcall" (this: ^IDirectInput8W, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_w(this), ver) }
-@(private) di8a_find_device :: proc "stdcall" (this: ^IDirectInput8A, cls: REFGUID, name: LPCSTR, out: ^GUID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8A::FindDevice called"); return DIERR_OBJECTNOTFOUND }
-@(private) di8w_find_device :: proc "stdcall" (this: ^IDirectInput8W, cls: REFGUID, name: LPCWSTR, out: ^GUID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8W::FindDevice called"); return DIERR_OBJECTNOTFOUND }
-@(private) di8a_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8A, u: LPCSTR, af: LPVOID, cb: LPVOID, ref: LPVOID, f: DWORD) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8A::EnumDevicesBySemantics called"); return E_NOTIMPL }
-@(private) di8w_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8W, u: LPCWSTR, af: LPVOID, cb: LPVOID, ref: LPVOID, f: DWORD) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8W::EnumDevicesBySemantics called"); return E_NOTIMPL }
-@(private) di8a_configure_devices :: proc "stdcall" (this: ^IDirectInput8A, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8A::ConfigureDevices called"); return E_NOTIMPL }
-@(private) di8w_configure_devices :: proc "stdcall" (this: ^IDirectInput8W, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT { context = runtime.default_context(); b.platform_debug_log("IDirectInput8W::ConfigureDevices called"); return E_NOTIMPL }
-
-// ============================================================================
-// IDirectInputJoyConfig8 implementation
-// ============================================================================
-
 @(private)
-jc_query_interface :: proc "stdcall" (this: ^IDirectInputJoyConfig8, riid: REFIID, ppvOut: ^LPVOID) -> HRESULT {
-    return di8_qi(di8_from_jc(this), riid, ppvOut)
-}
-
-@(private)
-jc_add_ref :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> DWORD {
-    return DWORD(sync.atomic_add(&di8_from_jc(this).ref_count, 1) + 1)
-}
-
-@(private)
-jc_release :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> DWORD {
-    context = runtime.default_context()
-    return di8_release(di8_from_jc(this))
-}
-
-@(private)
-jc_acquire :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::Acquire called")
-    return DI_OK
-}
-
-@(private)
-jc_unacquire :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::Unacquire called")
-    return DI_OK
-}
-
-@(private)
-jc_set_cooperative_level :: proc "stdcall" (this: ^IDirectInputJoyConfig8, hwnd: HWND, dwFlags: DWORD) -> HRESULT {
-    context = runtime.default_context()
-    dbg_log_hex("JoyConfig8::SetCooperativeLevel flags=", dwFlags)
-    return DI_OK
-}
-
-@(private)
-jc_send_notify :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::SendNotify called")
-    return DI_OK
-}
-
-@(private)
-jc_enum_types :: proc "stdcall" (this: ^IDirectInputJoyConfig8, cb: LPDIJOYTYPECALLBACK, pvRef: LPVOID) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::EnumTypes called")
-    if cb != nil {
-        name := [?]WCHAR{'V','I','D','_','0','5','4','C','&','P','I','D','_','0','9','C','C', 0}
-        _ = cb(&name[0], pvRef)
+di8_find_device_impl :: proc(cls: GUID, name: string, out: ^GUID) -> HRESULT {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    if out == nil {
+        return E_POINTER
     }
-    return DI_OK
-}
-
-@(private)
-jc_get_type_info :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, pjti: ^DIJOYTYPEINFO, dwFlags: DWORD) -> HRESULT {
-    context = runtime.default_context()
-    dbg_log_hex("JoyConfig8::GetTypeInfo flags=", dwFlags)
-    if pjti == nil || pjti.dwSize < size_of(DIJOYTYPEINFO_DX5) {
-        return DIERR_INVALIDPARAM
+    if len(name) == 0 {
+        return DIERR_OBJECTNOTFOUND
     }
-    sz := pjti.dwSize
-    clear_sz := min(int(sz), size_of(DIJOYTYPEINFO))
-    mem.zero(pjti, clear_sz)
-    pjti.dwSize = sz
-    pjti.hws.dwFlags = JOY_HWS_ISGAMEPAD | JOY_HWS_HASZ | JOY_HWS_HASR | JOY_HWS_HASPOV
-    pjti.hws.dwNumButtons = 14
-    copy_utf16_name(pjti.wszDisplayName[:], "Sony DualShock 4 Wireless Controller")
-    if sz >= size_of(DIJOYTYPEINFO_DX6) {
-        copy_utf16_name(pjti.wszHardwareId[:], "HID\\VID_054C&PID_09CC")
-    }
-    return DI_OK
-}
-
-@(private)
-jc_set_type_info :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, pjti: ^DIJOYTYPEINFO, dwFlags: DWORD, pwszNewName: LPCWSTR) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::SetTypeInfo called")
-    return E_NOTIMPL
-}
-
-@(private)
-jc_delete_type :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::DeleteType called")
-    return E_NOTIMPL
-}
-
-@(private)
-jc_get_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc: ^DIJOYCONFIG, dwFlags: DWORD) -> HRESULT {
-    context = runtime.default_context()
-    dbg_log_hex2("JoyConfig8::GetConfig idJoy=", idJoy, " flags=", dwFlags)
-    if pjc == nil || pjc.dwSize < size_of(DIJOYCONFIG_DX5) {
-        b.platform_debug_log("JoyConfig8::GetConfig -> DIERR_INVALIDPARAM")
-        return DIERR_INVALIDPARAM
-    }
-    pads := b.enumerate_gamepads(context.temp_allocator)
-    if int(idJoy) >= len(pads) {
-        b.platform_debug_log("JoyConfig8::GetConfig -> DIERR_NOMOREITEMS")
-        return DIERR_NOMOREITEMS
-    }
-    pad := pads[idJoy]
-    model_idx := u16(0)
-    for i in 0 ..< int(idJoy) {
-        if pads[i].model == pad.model {
-            model_idx += 1
+    // Check live attached devices first, then all known device profiles.
+    flags := [2]DWORD{DIEDFL_ATTACHEDONLY, DIEDFL_ALLDEVICES}
+    for fl in flags {
+        entries := collect_enum_entries(DI8DEVCLASS_ALL, fl, context.temp_allocator)
+        for e in entries {
+            iname, pname, _, _ := device_names(e.kind, e.model)
+            if len(e.name) > 0 {
+                pname = e.name
+            }
+            if ascii_eq_ci(name, iname) || ascii_eq_ci(name, pname) {
+                out^ = e.guid
+                return DI_OK
+            }
         }
     }
-    sz := pjc.dwSize
-    clear_sz := min(int(sz), size_of(DIJOYCONFIG))
-    mem.zero(pjc, clear_sz)
-    pjc.dwSize = sz
-    pjc.guidInstance = gamepad_instance_guid(pad.model, model_idx)
-    if pad.model == .DualShock4 {
-        copy_utf16_name(pjc.wszType[:], "VID_054C&PID_09CC")
+    return DIERR_OBJECTNOTFOUND
+}
+
+@(private) di8a_initialize :: proc "stdcall" (this: ^IDirectInput8A, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_a(this), ver) }
+@(private) di8w_initialize :: proc "stdcall" (this: ^IDirectInput8W, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_w(this), ver) }
+
+@(private)
+di8a_find_device :: proc "stdcall" (this: ^IDirectInput8A, cls: REFGUID, name: LPCSTR, out: ^GUID) -> HRESULT {
+    context = runtime.default_context()
+    if cls == nil || name == nil || out == nil { return E_POINTER }
+    return di8_find_device_impl(cls^, cstr_to_str_temp(name), out)
+}
+
+@(private)
+di8w_find_device :: proc "stdcall" (this: ^IDirectInput8W, cls: REFGUID, name: LPCWSTR, out: ^GUID) -> HRESULT {
+    context = runtime.default_context()
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    if cls == nil || name == nil || out == nil { return E_POINTER }
+    return di8_find_device_impl(cls^, wstr_to_utf8_temp(name), out)
+}
+
+@(private)
+di8a_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8A, u: LPCSTR, af: LPVOID, cb: LPVOID, ref: LPVOID, f: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    if af == nil || cb == nil { return E_POINTER }
+    lpaf := cast(^DIACTIONFORMATA)af
+    if lpaf.dwSize < size_of(DIACTIONFORMATA) { return DIERR_INVALIDPARAM }
+    enum_cb := cast(DIENUMDEVICESBYSEMANTICSCALLBACKA)cb
+    self := di8_from_a(this)
+    enum_flags := DIEDFL_ATTACHEDONLY
+    if (f & DIEDBSFL_FORCEFEEDBACK) != 0 {
+        enum_flags |= DIEDFL_FORCEFEEDBACK
+    }
+    entries := collect_enum_entries(DI8DEVCLASS_ALL, enum_flags, context.temp_allocator)
+    total := u32(len(entries))
+    for e, idx in entries {
+        dev, hr := create_device_impl(self, e.guid)
+        if DI_FAILED(hr) { continue }
+        _ = am_build_action_map_a(dev.kind, dev.guid, &dev.props, &dev.data_format, lpaf, u, DIDBAM_DEFAULT)
+        inst: DIDEVICEINSTANCEA
+        fill_device_instance_a(e.guid, e.kind, e.model, &inst, e.name)
+        rem := total - u32(idx) - 1
+        res := enum_cb(&inst, &dev.iface_a, 0, rem, ref)
+        dev8_release(dev)
+        if res == DIENUM_STOP { break }
+    }
+    return DI_OK
+}
+
+@(private)
+di8w_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8W, u: LPCWSTR, af: LPVOID, cb: LPVOID, ref: LPVOID, f: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    if af == nil || cb == nil { return E_POINTER }
+    lpaf := cast(^DIACTIONFORMATW)af
+    if lpaf.dwSize < size_of(DIACTIONFORMATW) { return DIERR_INVALIDPARAM }
+    enum_cb := cast(DIENUMDEVICESBYSEMANTICSCALLBACKW)cb
+    self := di8_from_w(this)
+    enum_flags := DIEDFL_ATTACHEDONLY
+    if (f & DIEDBSFL_FORCEFEEDBACK) != 0 {
+        enum_flags |= DIEDFL_FORCEFEEDBACK
+    }
+    entries := collect_enum_entries(DI8DEVCLASS_ALL, enum_flags, context.temp_allocator)
+    total := u32(len(entries))
+    for e, idx in entries {
+        dev, hr := create_device_impl(self, e.guid)
+        if DI_FAILED(hr) { continue }
+        _ = am_build_action_map_w(dev.kind, dev.guid, &dev.props, &dev.data_format, lpaf, u, DIDBAM_DEFAULT)
+        inst: DIDEVICEINSTANCEW
+        fill_device_instance_w(e.guid, e.kind, e.model, &inst, e.name)
+        rem := total - u32(idx) - 1
+        res := enum_cb(&inst, &dev.iface_w, 0, rem, ref)
+        dev8_release(dev)
+        if res == DIENUM_STOP { break }
+    }
+    return DI_OK
+}
+
+@(private)
+di8a_configure_devices :: proc "stdcall" (this: ^IDirectInput8A, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT {
+    context = runtime.default_context()
+    return am_configure_devices_a(cast(DICONFIGUREDEVICESCALLBACK)cb, cast(^DICONFIGUREDEVICESPARAMSA)p, f, ref)
+}
+
+@(private)
+di8w_configure_devices :: proc "stdcall" (this: ^IDirectInput8W, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT {
+    context = runtime.default_context()
+    return am_configure_devices_w(cast(DICONFIGUREDEVICESCALLBACK)cb, cast(^DICONFIGUREDEVICESPARAMSW)p, f, ref)
+}
+
+// ============================================================================
+// IDirectInputJoyConfig8 implementation (delegating to JoyConfig_Store)
+// ============================================================================
+
+@(private) jc_query_interface :: proc "stdcall" (this: ^IDirectInputJoyConfig8, riid: REFIID, ppvOut: ^LPVOID) -> HRESULT { return di8_qi(di8_from_jc(this), riid, ppvOut) }
+@(private) jc_add_ref :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> DWORD { return DWORD(sync.atomic_add(&di8_from_jc(this).ref_count, 1) + 1) }
+@(private) jc_release :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> DWORD { context = runtime.default_context(); return di8_release(di8_from_jc(this)) }
+@(private) jc_acquire :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT { context = runtime.default_context(); return jc_store_acquire(true) }
+@(private) jc_unacquire :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT { context = runtime.default_context(); return jc_store_unacquire() }
+@(private) jc_set_cooperative_level :: proc "stdcall" (this: ^IDirectInputJoyConfig8, hwnd: HWND, dwFlags: DWORD) -> HRESULT { context = runtime.default_context(); return jc_store_set_cooperative_level(hwnd, dwFlags) }
+@(private) jc_send_notify :: proc "stdcall" (this: ^IDirectInputJoyConfig8) -> HRESULT { context = runtime.default_context(); return jc_store_send_notify() }
+@(private) jc_enum_types :: proc "stdcall" (this: ^IDirectInputJoyConfig8, cb: LPDIJOYTYPECALLBACK, pvRef: LPVOID) -> HRESULT { context = runtime.default_context(); return jc_store_enum_types(cb, pvRef) }
+@(private) jc_get_type_info :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, pjti: ^DIJOYTYPEINFO, dwFlags: DWORD) -> HRESULT { context = runtime.default_context(); return jc_store_get_type_info(pwszType, pjti, dwFlags) }
+@(private) jc_set_type_info :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, pjti: ^DIJOYTYPEINFO, dwFlags: DWORD, pwszNewName: LPCWSTR) -> HRESULT { context = runtime.default_context(); return jc_store_set_type_info(pwszType, pjti, dwFlags, pwszNewName) }
+@(private) jc_delete_type :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR) -> HRESULT { context = runtime.default_context(); return jc_store_delete_type(pwszType) }
+@(private) jc_get_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc: ^DIJOYCONFIG, dwFlags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    pads := b.enumerate_gamepads(context.temp_allocator)
+    return jc_store_get_config(idJoy, pjc, dwFlags, pads)
+}
+@(private) jc_set_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc: ^DIJOYCONFIG, dwFlags: DWORD) -> HRESULT { context = runtime.default_context(); return jc_store_set_config(idJoy, pjc, dwFlags) }
+@(private) jc_delete_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT) -> HRESULT { context = runtime.default_context(); return jc_store_delete_config(idJoy) }
+@(private) jc_get_user_values :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pjuv: ^DIJOYUSERVALUES, dwFlags: DWORD) -> HRESULT { context = runtime.default_context(); return jc_store_get_user_values(pjuv, dwFlags) }
+@(private) jc_set_user_values :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pjuv: ^DIJOYUSERVALUES, dwFlags: DWORD) -> HRESULT { context = runtime.default_context(); return jc_store_set_user_values(pjuv, dwFlags) }
+@(private) jc_add_new_hardware :: proc "stdcall" (this: ^IDirectInputJoyConfig8, hwnd: HWND, rguid: REFGUID) -> HRESULT { context = runtime.default_context(); return jc_store_add_new_hardware(hwnd, rguid) }
+@(private) jc_open_type_key :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, sam: DWORD, phkey: ^HANDLE) -> HRESULT { context = runtime.default_context(); return jc_store_open_type_key(pwszType, sam, phkey) }
+@(private) jc_open_app_status_key :: proc "stdcall" (this: ^IDirectInputJoyConfig8, phkey: ^HANDLE) -> HRESULT { context = runtime.default_context(); return jc_store_open_app_status_key(phkey) }
+
+// ============================================================================
+// IDirectInputDevice8 shared helpers (thread-safe via self.lock)
+// ============================================================================
+
+@(private)
+push_buffered_event_locked :: proc(self: ^DirectInputDevice8_Impl, canonical_ofs: DWORD, data: DWORD, timestamp: DWORD) -> bool {
+    if self.props.buffer_size == 0 {
+        return false
+    }
+    if u32(len(self.events)) >= self.props.buffer_size {
+        self.buffer_overflow = true
+        return false
+    }
+    out_ofs := canonical_ofs
+    if self.data_format.is_custom {
+        if mapped, ok := canonical_to_custom_offset(&self.data_format, self.kind, canonical_ofs); ok {
+            out_ofs = mapped
+        } else {
+            return false
+        }
+    }
+    self.sequence += 1
+    append(&self.events, DIDEVICEOBJECTDATA{
+        dwOfs       = out_ofs,
+        dwData      = data,
+        dwTimeStamp = timestamp,
+        dwSequence  = self.sequence,
+        uAppData    = props_get_app_data(&self.props, canonical_ofs),
+    })
+    return true
+}
+
+@(private)
+emit_gamepad_buffer_diffs_locked :: proc(self: ^DirectInputDevice8_Impl, prev: ^b.DualShock_State, curr: ^b.DualShock_State, ts: DWORD) -> bool {
+    if self.props.buffer_size == 0 {
+        return false
+    }
+    emitted := false
+
+    // Axes 0..5 + Sliders 6..7
+    if curr.has_generic_layout {
+        for i in 0 ..< 8 {
+            if !curr.generic_axis_present[i] { continue }
+            if prev.generic_axes[i] != curr.generic_axes[i] {
+                ofs := DWORD(i * 4)
+                scaled := props_scale_axis_u16(&self.props, ofs, curr.generic_axes[i])
+                if push_buffered_event_locked(self, ofs, DWORD(scaled), ts) {
+                    emitted = true
+                }
+            }
+        }
     } else {
-        copy_utf16_name(pjc.wszType[:], "VID_054C&PID_0CE6")
+        raw_prev := [8]u8{prev.left_x, prev.left_y, prev.right_x, prev.l2_trigger, prev.r2_trigger, prev.right_y, prev.sliders[0], prev.sliders[1]}
+        raw_curr := [8]u8{curr.left_x, curr.left_y, curr.right_x, curr.l2_trigger, curr.r2_trigger, curr.right_y, curr.sliders[0], curr.sliders[1]}
+        for i in 0 ..< 8 {
+            if raw_prev[i] != raw_curr[i] {
+                ofs := DWORD(i * 4)
+                scaled := props_scale_axis(&self.props, ofs, raw_curr[i])
+                if push_buffered_event_locked(self, ofs, DWORD(scaled), ts) {
+                    emitted = true
+                }
+            }
+        }
     }
-    pjc.hwc.hws.dwFlags = JOY_HWS_ISGAMEPAD | JOY_HWS_HASZ | JOY_HWS_HASR | JOY_HWS_HASPOV
-    pjc.hwc.hws.dwNumButtons = 14
-    pjc.hwc.dwUsageSettings = JOY_US_PRESENT
-    pjc.hwc.dwType = JOY_HW_CUSTOM
-    pjc.dwGain = 10000
-    copy_utf16_name(pjc.wszCallout[:], "")
-    b.platform_debug_log("JoyConfig8::GetConfig -> DI_OK")
-    return DI_OK
-}
 
-@(private)
-jc_set_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT, pjc: ^DIJOYCONFIG, dwFlags: DWORD) -> HRESULT {
-    context = runtime.default_context()
-    dbg_log_hex("JoyConfig8::SetConfig idJoy=", idJoy)
-    return DI_OK
-}
-
-@(private)
-jc_delete_config :: proc "stdcall" (this: ^IDirectInputJoyConfig8, idJoy: UINT) -> HRESULT {
-    context = runtime.default_context()
-    dbg_log_hex("JoyConfig8::DeleteConfig idJoy=", idJoy)
-    return E_NOTIMPL
-}
-
-@(private)
-jc_get_user_values :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pjuv: ^DIJOYUSERVALUES, dwFlags: DWORD) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::GetUserValues called")
-    if pjuv == nil || pjuv.dwSize < 4 {
-        return DIERR_INVALIDPARAM
+    // POVs 0..3
+    for i in 0 ..< 4 {
+        p_pov := prev.povs[i]
+        c_pov := curr.povs[i]
+        if i == 0 && !curr.has_generic_layout {
+            p_pov = b.dpad_hat_to_di_pov(prev.dpad_hat)
+            c_pov = b.dpad_hat_to_di_pov(curr.dpad_hat)
+        }
+        if p_pov != c_pov {
+            if push_buffered_event_locked(self, DWORD(32 + i*4), c_pov, ts) {
+                emitted = true
+            }
+        }
     }
-    sz := pjuv.dwSize
-    clear_sz := min(int(sz), size_of(DIJOYUSERVALUES))
-    mem.zero(pjuv, clear_sz)
-    pjuv.dwSize = sz
-    return DI_OK
+
+    // Buttons 0..127
+    btn_count := int(max(prev.num_buttons, curr.num_buttons))
+    if btn_count == 0 { btn_count = 14 }
+    if btn_count > 128 { btn_count = 128 }
+    for i in 0 ..< btn_count {
+        pb := prev.extra_buttons[i] if (curr.has_generic_layout || prev.num_buttons > 0 || i >= 14) else prev.buttons[i]
+        cb := curr.extra_buttons[i] if (curr.has_generic_layout || curr.num_buttons > 0 || i >= 14) else curr.buttons[i]
+        if pb != cb {
+            if push_buffered_event_locked(self, DWORD(48 + i), DWORD(cb), ts) {
+                emitted = true
+            }
+        }
+    }
+
+    return emitted
 }
 
 @(private)
-jc_set_user_values :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pjuv: ^DIJOYUSERVALUES, dwFlags: DWORD) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::SetUserValues called")
-    return DI_OK
+check_foreground_locked :: proc(self: ^DirectInputDevice8_Impl) -> bool {
+    if (self.coop_flags & DISCL_FOREGROUND) != 0 && !b.is_window_foreground(self.hwnd) {
+        self.acquired = false
+        if self.plat_handle != nil {
+            b.platform_set_event_notification(self.plat_handle, nil)
+            b.platform_close_device(self.plat_handle)
+            self.plat_handle = nil
+        }
+        return false
+    }
+    return true
 }
-
-@(private)
-jc_add_new_hardware :: proc "stdcall" (this: ^IDirectInputJoyConfig8, hwnd: HWND, rguid: REFGUID) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::AddNewHardware called")
-    return E_NOTIMPL
-}
-
-@(private)
-jc_open_type_key :: proc "stdcall" (this: ^IDirectInputJoyConfig8, pwszType: LPCWSTR, sam: DWORD, phkey: ^HANDLE) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::OpenTypeKey called")
-    return E_NOTIMPL
-}
-
-@(private)
-jc_open_app_status_key :: proc "stdcall" (this: ^IDirectInputJoyConfig8, phkey: ^HANDLE) -> HRESULT {
-    context = runtime.default_context()
-    b.platform_debug_log("JoyConfig8::OpenAppStatusKey called")
-    return E_NOTIMPL
-}
-
-// ============================================================================
-// IDirectInputDevice8 shared helpers
-// ============================================================================
 
 @(private)
 dev8_qi :: proc "stdcall" (self: ^DirectInputDevice8_Impl, riid: REFIID, ppv: ^LPVOID) -> HRESULT {
@@ -1061,9 +1263,12 @@ dev8_release :: proc(self: ^DirectInputDevice8_Impl) -> DWORD {
     if rem <= 0 {
         parent := self.parent
         if self.plat_handle != nil {
+            b.platform_set_event_notification(self.plat_handle, nil)
             b.platform_close_device(self.plat_handle)
             self.plat_handle = nil
         }
+        ff_engine_destroy(&self.ff)
+        props_destroy(&self.props)
         destroy_compiled_data_format(&self.data_format)
         delete(self.events)
         delete(self.device_path)
@@ -1079,17 +1284,25 @@ dev8_release :: proc(self: ^DirectInputDevice8_Impl) -> DWORD {
 
 @(private)
 dev8_acquire :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
     if self.acquired {
         return S_FALSE
     }
-    if (self.coop_flags & DISCL_FOREGROUND) != 0 && !b.platform_is_window_foreground(self.hwnd) {
+    if (self.coop_flags & DISCL_FOREGROUND) != 0 && !b.is_window_foreground(self.hwnd) {
         return DIERR_OTHERAPPHASPRIO
     }
     if self.plat_handle == nil {
         self.plat_handle = b.platform_open_device(self.kind, self.ds_model, self.device_path)
     }
-    if self.plat_handle != nil && self.event_handle != nil {
-        b.platform_set_event_notification(self.plat_handle, self.event_handle)
+    if self.plat_handle != nil {
+        if self.coop_flags != 0 {
+            _ = b.platform_set_cooperative_level(self.plat_handle, self.hwnd, self.coop_flags)
+        }
+        if self.event_handle != nil {
+            b.platform_set_event_notification(self.plat_handle, self.event_handle)
+        }
     }
     self.acquired = true
     return DI_OK
@@ -1097,6 +1310,9 @@ dev8_acquire :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
 
 @(private)
 dev8_unacquire :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
     if !self.acquired {
         return DI_NOEFFECT
     }
@@ -1110,7 +1326,38 @@ dev8_unacquire :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
 }
 
 @(private)
+dev8_set_coop_level :: proc(self: ^DirectInputDevice8_Impl, hwnd: HWND, fl: DWORD) -> HRESULT {
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
+    if self.acquired {
+        return DIERR_ACQUIRED
+    }
+    if (fl & DISCL_EXCLUSIVE) != 0 && (fl & DISCL_NONEXCLUSIVE) != 0 {
+        return E_INVALIDARG
+    }
+    if (fl & DISCL_FOREGROUND) != 0 && (fl & DISCL_BACKGROUND) != 0 {
+        return E_INVALIDARG
+    }
+    if (fl & DISCL_EXCLUSIVE) != 0 && (fl & DISCL_BACKGROUND) != 0 {
+        return E_INVALIDARG
+    }
+    if (fl & DISCL_FOREGROUND) != 0 && hwnd == nil {
+        return E_INVALIDARG
+    }
+    self.hwnd = hwnd
+    self.coop_flags = fl
+    if self.plat_handle != nil {
+        _ = b.platform_set_cooperative_level(self.plat_handle, hwnd, fl)
+    }
+    return DI_OK
+}
+
+@(private)
 dev8_set_event_notification :: proc(self: ^DirectInputDevice8_Impl, h: HANDLE) -> HRESULT {
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
     if self.acquired {
         return DIERR_ACQUIRED
     }
@@ -1122,25 +1369,98 @@ dev8_set_event_notification :: proc(self: ^DirectInputDevice8_Impl, h: HANDLE) -
 }
 
 @(private)
-dev8_poll :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
+dev8_set_data_format :: proc(self: ^DirectInputDevice8_Impl, df: ^DIDATAFORMAT) -> HRESULT {
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
+    if self.acquired {
+        return DIERR_ACQUIRED
+    }
+    hr := compile_data_format(self.kind, df, &self.data_format)
+    if DI_SUCCEEDED(hr) {
+        if (self.data_format.axis_mode_flag & DIDF_RELAXIS) != 0 {
+            self.props.axis_mode = DIPROPAXISMODE_REL
+        } else if (self.data_format.axis_mode_flag & DIDF_ABSAXIS) != 0 {
+            self.props.axis_mode = DIPROPAXISMODE_ABS
+        }
+    }
+    return hr
+}
+
+@(private)
+dev8_initialize :: proc(self: ^DirectInputDevice8_Impl, h: HINSTANCE, ver: DWORD, rguid: REFGUID) -> HRESULT {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
+    if self.acquired {
+        return DIERR_ACQUIRED
+    }
+    if ver != DIRECTINPUT_VERSION {
+        return DIERR_OLDDIRECTINPUTVERSION
+    }
+    if rguid == nil {
+        return E_POINTER
+    }
+    info, ok := resolve_device_guid(rguid^)
+    if !ok {
+        return DIERR_DEVICENOTREG
+    }
+    if self.plat_handle != nil {
+        b.platform_set_event_notification(self.plat_handle, nil)
+        b.platform_close_device(self.plat_handle)
+        self.plat_handle = nil
+    }
+    ff_engine_destroy(&self.ff)
+    props_destroy(&self.props)
+    delete(self.device_path)
+    clear(&self.events)
+    self.buffer_overflow = false
+    init_device_from_info(self, rguid^, info)
+    return DI_OK
+}
+
+@(private)
+dev8_tick_ff_locked :: proc(self: ^DirectInputDevice8_Impl, now_ms: u32) {
+    if self.kind != .Gamepad || !self.has_ff || len(self.ff.effects) == 0 {
+        return
+    }
+    sx := (f64(self.ds_state.left_x) - 127.5) / 127.5
+    sy := (f64(self.ds_state.left_y) - 127.5) / 127.5
+    vx := (f64(self.ds_state.left_x) - f64(self.prev_poll_ds.left_x)) / 127.5
+    vy := (f64(self.ds_state.left_y) - f64(self.prev_poll_ds.left_y)) / 127.5
+    weak, strong, _ := ff_evaluate_motors(&self.ff, now_ms, sx, sy, vx, vy, self.props.ff_gain)
+    if weak != self.ff.last_weak || strong != self.ff.last_strong {
+        ff_build_and_push_output(&self.ff, self.ds_model, self.ds_state.transport, self.plat_handle, weak, strong)
+    }
+}
+
+@(private)
+dev8_poll_locked :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
     if !self.acquired {
         return DIERR_NOTACQUIRED
     }
+    if !check_foreground_locked(self) {
+        return DIERR_INPUTLOST
+    }
+    now_ms := b.platform_tick_ms()
     if self.plat_handle == nil {
+        dev8_tick_ff_locked(self, now_ms)
         return DI_NOEFFECT
     }
+
     tmp_ev := make([dynamic]b.Raw_Event, 0, 8, context.temp_allocator)
     changed := false
     switch self.kind {
     case .Keyboard:
         prev := self.kbd_state
-        b.platform_poll_keyboard(self.plat_handle, &self.kbd_state, &tmp_ev if self.buffer_size > 0 else nil)
+        b.platform_poll_keyboard(self.plat_handle, &self.kbd_state, &tmp_ev if self.props.buffer_size > 0 else nil)
         if self.kbd_state != prev {
             changed = true
         }
     case .Mouse:
         delta: b.Raw_Mouse_State
-        b.platform_poll_mouse(self.plat_handle, &delta, &tmp_ev if self.buffer_size > 0 else nil)
+        b.platform_poll_mouse(self.plat_handle, &delta, &tmp_ev if self.props.buffer_size > 0 else nil)
         if delta.dx != 0 || delta.dy != 0 || delta.dz != 0 || delta.buttons != self.mouse_state.buttons {
             changed = true
         }
@@ -1153,7 +1473,11 @@ dev8_poll :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
         b.platform_poll_gamepad(self.plat_handle, &self.ds_state)
         if self.ds_state != prev {
             changed = true
+            _ = emit_gamepad_buffer_diffs_locked(self, &prev, &self.ds_state, now_ms)
         }
+        dev8_tick_ff_locked(self, now_ms)
+        self.prev_poll_ds = self.ds_state
+        self.has_prev_poll_ds = true
     case .Unknown:
         return DI_NOEFFECT
     }
@@ -1161,20 +1485,20 @@ dev8_poll :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
         changed = true
     }
     for e in tmp_ev {
-        if self.buffer_size > 0 && u32(len(self.events)) < self.buffer_size {
-            self.sequence += 1
-            append(&self.events, DIDEVICEOBJECTDATA{
-                dwOfs       = e.offset,
-                dwData      = e.data,
-                dwTimeStamp = e.timestamp,
-                dwSequence  = self.sequence,
-            })
-        }
+        _ = push_buffered_event_locked(self, e.offset, e.data, e.timestamp)
     }
     if changed && self.event_handle != nil {
         b.signal_event(self.event_handle)
     }
     return DI_OK
+}
+
+@(private)
+dev8_poll :: proc(self: ^DirectInputDevice8_Impl) -> HRESULT {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+    return dev8_poll_locked(self)
 }
 
 @(private)
@@ -1187,17 +1511,19 @@ dev8_get_caps :: proc "stdcall" (self: ^DirectInputDevice8_Impl, caps: ^DIDEVCAP
     switch self.kind {
     case .Keyboard:
         caps.dwDevType = DI8DEVTYPE_KEYBOARD | (DI8DEVTYPEKEYBOARD_PCENH << 8)
-        caps.dwButtons = 128
+        caps.dwButtons = u32(len(g_kbd_enum_diks))
     case .Mouse:
         caps.dwDevType = DI8DEVTYPE_MOUSE | (DI8DEVTYPEMOUSE_TRADITIONAL << 8)
         caps.dwAxes = 3
         caps.dwButtons = 8
     case .Gamepad:
         caps.dwDevType = DI8DEVTYPE_GAMEPAD | (DI8DEVTYPEGAMEPAD_STANDARD << 8)
-        caps.dwFlags |= DIDC_FORCEFEEDBACK
-        caps.dwAxes = 6
-        caps.dwButtons = 14
-        caps.dwPOVs = 1
+        if self.has_ff {
+            caps.dwFlags |= DIDC_FORCEFEEDBACK | DIDC_FFATTACK | DIDC_FFFADE | DIDC_SATURATION | DIDC_POSNEGCOEFFICIENTS | DIDC_POSNEGSATURATION | DIDC_DEADBAND | DIDC_STARTDELAY
+        }
+        caps.dwAxes = self.num_axes if self.num_axes > 0 else 6
+        caps.dwButtons = self.num_buttons if self.num_buttons > 0 else 14
+        caps.dwPOVs = self.num_povs if self.num_povs > 0 else 1
     case .Unknown:
         caps.dwDevType = DI8DEVTYPE_DEVICE
     }
@@ -1205,131 +1531,65 @@ dev8_get_caps :: proc "stdcall" (self: ^DirectInputDevice8_Impl, caps: ^DIDEVCAP
 }
 
 @(private)
-dev8_get_prop :: proc "stdcall" (self: ^DirectInputDevice8_Impl, prop: uintptr, pdiph: ^DIPROPHEADER) -> HRESULT {
-    if pdiph == nil || pdiph.dwHeaderSize != size_of(DIPROPHEADER) { return DIERR_INVALIDPARAM }
-    switch prop {
-    case DIPROP_BUFFERSIZE:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        (cast(^DIPROPDWORD)pdiph).dwData = self.buffer_size
-        return DI_OK
-    case DIPROP_AXISMODE:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        (cast(^DIPROPDWORD)pdiph).dwData = self.axis_mode
-        return DI_OK
-    case DIPROP_GRANULARITY:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        (cast(^DIPROPDWORD)pdiph).dwData = 1
-        return DI_OK
-    case DIPROP_RANGE, DIPROP_LOGICALRANGE, DIPROP_PHYSICALRANGE:
-        if pdiph.dwSize < size_of(DIPROPRANGE) { return DIERR_INVALIDPARAM }
-        pr := cast(^DIPROPRANGE)pdiph
-        pr.lMin = self.range_min
-        pr.lMax = self.range_max
-        return DI_OK
-    case DIPROP_DEADZONE:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        (cast(^DIPROPDWORD)pdiph).dwData = self.deadzone
-        return DI_OK
-    case DIPROP_SATURATION:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        (cast(^DIPROPDWORD)pdiph).dwData = self.saturation
-        return DI_OK
-    case DIPROP_FFGAIN:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        (cast(^DIPROPDWORD)pdiph).dwData = self.ff_gain
-        return DI_OK
-    case DIPROP_JOYSTICKID:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        (cast(^DIPROPDWORD)pdiph).dwData = self.joystick_id
-        return DI_OK
-    case DIPROP_VIDPID:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        (cast(^DIPROPDWORD)pdiph).dwData = DWORD(self.vid) | (DWORD(self.pid) << 16)
-        return DI_OK
-    case DIPROP_INSTANCENAME:
-        if pdiph.dwSize < size_of(DIPROPSTRING) { return DIERR_INVALIDPARAM }
-        iname, _, _ := device_names(self.kind, self.ds_model)
-        ps := cast(^DIPROPSTRING)pdiph
-        copy_utf16_name(ps.wsz[:], iname)
-        return DI_OK
-    case DIPROP_PRODUCTNAME:
-        if pdiph.dwSize < size_of(DIPROPSTRING) { return DIERR_INVALIDPARAM }
-        _, pname, _ := device_names(self.kind, self.ds_model)
-        ps := cast(^DIPROPSTRING)pdiph
-        copy_utf16_name(ps.wsz[:], pname)
-        return DI_OK
-    case DIPROP_GUIDANDPATH:
-        if pdiph.dwSize < size_of(DIPROPGUIDANDPATH) { return DIERR_INVALIDPARAM }
-        pg := cast(^DIPROPGUIDANDPATH)pdiph
-        pg.guidClass = self.guid
-        copy_utf16_name(pg.wszPath[:], self.device_path)
-        return DI_OK
-    }
-    return DIERR_UNSUPPORTED
+dev8_get_prop :: proc(self: ^DirectInputDevice8_Impl, prop: uintptr, pdiph: ^DIPROPHEADER) -> HRESULT {
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+    return props_get(&self.props, self.kind, self.guid, self.vid, self.pid, self.joystick_id, self.device_path, self.ff.load_percent, &self.data_format, prop, pdiph)
 }
 
 @(private)
-dev8_set_prop :: proc "stdcall" (self: ^DirectInputDevice8_Impl, prop: uintptr, pdiph: ^DIPROPHEADER) -> HRESULT {
-    if pdiph == nil || pdiph.dwHeaderSize != size_of(DIPROPHEADER) { return DIERR_INVALIDPARAM }
-    if self.acquired && prop != DIPROP_FFGAIN { return DIERR_OTHERAPPHASPRIO }
-    switch prop {
-    case DIPROP_BUFFERSIZE:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        self.buffer_size = (cast(^DIPROPDWORD)pdiph).dwData
-        return DI_OK
-    case DIPROP_AXISMODE:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        self.axis_mode = (cast(^DIPROPDWORD)pdiph).dwData
-        return DI_OK
-    case DIPROP_RANGE:
-        if pdiph.dwSize < size_of(DIPROPRANGE) { return DIERR_INVALIDPARAM }
-        pr := cast(^DIPROPRANGE)pdiph
-        self.range_min = pr.lMin
-        self.range_max = pr.lMax
-        return DI_OK
-    case DIPROP_DEADZONE:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        self.deadzone = min((cast(^DIPROPDWORD)pdiph).dwData, 10000)
-        return DI_OK
-    case DIPROP_SATURATION:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        self.saturation = min((cast(^DIPROPDWORD)pdiph).dwData, 10000)
-        return DI_OK
-    case DIPROP_FFGAIN:
-        if pdiph.dwSize < size_of(DIPROPDWORD) { return DIERR_INVALIDPARAM }
-        self.ff_gain = min((cast(^DIPROPDWORD)pdiph).dwData, 10000)
-        return DI_OK
+dev8_set_prop :: proc(self: ^DirectInputDevice8_Impl, prop: uintptr, pdiph: ^DIPROPHEADER) -> HRESULT {
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+    if prop == DIPROP_AUTOCENTER && pdiph != nil && pdiph.dwSize >= size_of(DIPROPDWORD) {
+        self.ff.autocenter = (cast(^DIPROPDWORD)pdiph).dwData
     }
-    return DIERR_UNSUPPORTED
+    return props_set(&self.props, self.kind, self.acquired, &self.data_format, prop, pdiph)
 }
 
 @(private)
 fill_joystate2 :: proc "contextless" (self: ^DirectInputDevice8_Impl, js: ^DIJOYSTATE2) {
     js^ = {}
-    js.lX  = b.scale_axis_u8(self.ds_state.left_x,     self.range_min, self.range_max, self.deadzone, self.saturation)
-    js.lY  = b.scale_axis_u8(self.ds_state.left_y,     self.range_min, self.range_max, self.deadzone, self.saturation)
-    js.lZ  = b.scale_axis_u8(self.ds_state.right_x,    self.range_min, self.range_max, self.deadzone, self.saturation)
-    js.lRz = b.scale_axis_u8(self.ds_state.right_y,    self.range_min, self.range_max, self.deadzone, self.saturation)
-    js.lRx = b.scale_axis_u8(self.ds_state.l2_trigger, self.range_min, self.range_max, self.deadzone, self.saturation)
-    js.lRy = b.scale_axis_u8(self.ds_state.r2_trigger, self.range_min, self.range_max, self.deadzone, self.saturation)
-
-    js.rgdwPOV[0] = b.dpad_hat_to_di_pov(self.ds_state.dpad_hat)
-    js.rgdwPOV[1] = 0xFFFFFFFF
-    js.rgdwPOV[2] = 0xFFFFFFFF
-    js.rgdwPOV[3] = 0xFFFFFFFF
-
-    for i in 0 ..< len(self.ds_state.buttons) {
-        js.rgbButtons[i] = self.ds_state.buttons[i]
+    if self.ds_state.has_generic_layout {
+        js.lX           = props_scale_axis_u16(&self.props, 0,  self.ds_state.generic_axes[0]) if self.ds_state.generic_axis_present[0] else 0
+        js.lY           = props_scale_axis_u16(&self.props, 4,  self.ds_state.generic_axes[1]) if self.ds_state.generic_axis_present[1] else 0
+        js.lZ           = props_scale_axis_u16(&self.props, 8,  self.ds_state.generic_axes[2]) if self.ds_state.generic_axis_present[2] else 0
+        js.lRx          = props_scale_axis_u16(&self.props, 12, self.ds_state.generic_axes[3]) if self.ds_state.generic_axis_present[3] else 0
+        js.lRy          = props_scale_axis_u16(&self.props, 16, self.ds_state.generic_axes[4]) if self.ds_state.generic_axis_present[4] else 0
+        js.lRz          = props_scale_axis_u16(&self.props, 20, self.ds_state.generic_axes[5]) if self.ds_state.generic_axis_present[5] else 0
+        js.rglSlider[0] = props_scale_axis_u16(&self.props, 24, self.ds_state.generic_axes[6]) if self.ds_state.generic_axis_present[6] else 0
+        js.rglSlider[1] = props_scale_axis_u16(&self.props, 28, self.ds_state.generic_axes[7]) if self.ds_state.generic_axis_present[7] else 0
+        js.rgdwPOV      = self.ds_state.povs
+        copy(js.rgbButtons[:], self.ds_state.extra_buttons[:])
+    } else {
+        js.lX  = props_scale_axis(&self.props, 0,  self.ds_state.left_x)
+        js.lY  = props_scale_axis(&self.props, 4,  self.ds_state.left_y)
+        js.lZ  = props_scale_axis(&self.props, 8,  self.ds_state.right_x)
+        js.lRx = props_scale_axis(&self.props, 12, self.ds_state.l2_trigger)
+        js.lRy = props_scale_axis(&self.props, 16, self.ds_state.r2_trigger)
+        js.lRz = props_scale_axis(&self.props, 20, self.ds_state.right_y)
+        js.rgdwPOV[0] = b.dpad_hat_to_di_pov(self.ds_state.dpad_hat)
+        js.rgdwPOV[1] = 0xFFFFFFFF
+        js.rgdwPOV[2] = 0xFFFFFFFF
+        js.rgdwPOV[3] = 0xFFFFFFFF
+        for i in 0 ..< len(self.ds_state.buttons) {
+            js.rgbButtons[i] = self.ds_state.buttons[i]
+        }
     }
 }
 
 @(private)
 dev8_get_state :: proc(self: ^DirectInputDevice8_Impl, cbData: DWORD, lpvData: LPVOID) -> HRESULT {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
     if lpvData == nil { return E_POINTER }
     if !self.acquired { return DIERR_NOTACQUIRED }
 
-    // Refresh live OS device state if open.
-    _ = dev8_poll(self)
+    if hr := dev8_poll_locked(self); hr == DIERR_INPUTLOST {
+        return DIERR_INPUTLOST
+    }
 
     // Custom SetDataFormat offset-remapped path.
     if self.data_format.is_custom && cbData == self.data_format.data_size {
@@ -1342,7 +1602,7 @@ dev8_get_state :: proc(self: ^DirectInputDevice8_Impl, cbData: DWORD, lpvData: L
             ms2 := DIMOUSESTATE2{lX = self.mouse_state.dx, lY = self.mouse_state.dy, lZ = self.mouse_state.dz}
             copy(ms2.rgbButtons[:], self.mouse_state.buttons[:8])
             write_custom_mouse_state(&self.data_format, &ms2, dst)
-            if self.axis_mode == DIPROPAXISMODE_REL {
+            if self.props.axis_mode == DIPROPAXISMODE_REL {
                 self.mouse_state.dx = 0
                 self.mouse_state.dy = 0
                 self.mouse_state.dz = 0
@@ -1369,7 +1629,7 @@ dev8_get_state :: proc(self: ^DirectInputDevice8_Impl, cbData: DWORD, lpvData: L
             ms := cast(^DIMOUSESTATE)lpvData
             ms.lX, ms.lY, ms.lZ = self.mouse_state.dx, self.mouse_state.dy, self.mouse_state.dz
             copy(ms.rgbButtons[:], self.mouse_state.buttons[:4])
-            if self.axis_mode == DIPROPAXISMODE_REL {
+            if self.props.axis_mode == DIPROPAXISMODE_REL {
                 self.mouse_state.dx = 0
                 self.mouse_state.dy = 0
                 self.mouse_state.dz = 0
@@ -1379,7 +1639,7 @@ dev8_get_state :: proc(self: ^DirectInputDevice8_Impl, cbData: DWORD, lpvData: L
             ms2 := cast(^DIMOUSESTATE2)lpvData
             ms2.lX, ms2.lY, ms2.lZ = self.mouse_state.dx, self.mouse_state.dy, self.mouse_state.dz
             copy(ms2.rgbButtons[:], self.mouse_state.buttons[:8])
-            if self.axis_mode == DIPROPAXISMODE_REL {
+            if self.props.axis_mode == DIPROPAXISMODE_REL {
                 self.mouse_state.dx = 0
                 self.mouse_state.dy = 0
                 self.mouse_state.dz = 0
@@ -1411,10 +1671,29 @@ dev8_get_state :: proc(self: ^DirectInputDevice8_Impl, cbData: DWORD, lpvData: L
 
 @(private)
 dev8_get_data :: proc(self: ^DirectInputDevice8_Impl, cbObj: DWORD, rgdod: [^]DIDEVICEOBJECTDATA, pdwInOut: ^DWORD, dwFlags: DWORD) -> HRESULT {
+    runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
     if pdwInOut == nil || cbObj != size_of(DIDEVICEOBJECTDATA) { return DIERR_INVALIDPARAM }
     if !self.acquired { return DIERR_NOTACQUIRED }
 
-    _ = dev8_poll(self)
+    if hr := dev8_poll_locked(self); hr == DIERR_INPUTLOST {
+        return DIERR_INPUTLOST
+    }
+
+    overflowed := self.buffer_overflow
+
+    // Flush semantics: rgdod == nil && *pdwInOut == INFINITE (0xFFFFFFFF)
+    if rgdod == nil && pdwInOut^ == DIGDD_FLUSH_ALL {
+        flushed := DWORD(len(self.events))
+        if (dwFlags & DIGDD_PEEK) == 0 {
+            clear(&self.events)
+            self.buffer_overflow = false
+        }
+        pdwInOut^ = flushed
+        return DI_BUFFEROVERFLOW if overflowed else DI_OK
+    }
 
     requested := int(pdwInOut^)
     available := len(self.events)
@@ -1431,281 +1710,522 @@ dev8_get_data :: proc(self: ^DirectInputDevice8_Impl, cbObj: DWORD, rgdod: [^]DI
             self.events[i] = self.events[i + to_copy]
         }
         resize(&self.events, rem)
+        if rem == 0 {
+            self.buffer_overflow = false
+        }
+    }
+    return DI_BUFFEROVERFLOW if overflowed else DI_OK
+}
+
+@(private)
+dev8_send_device_data :: proc(self: ^DirectInputDevice8_Impl, cbObj: DWORD, rgdod: LPVOID, pdwInOut: ^DWORD, fl: DWORD) -> HRESULT {
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+    if pdwInOut == nil || cbObj != size_of(DIDEVICEOBJECTDATA) || rgdod == nil {
+        return DIERR_INVALIDPARAM
+    }
+    if !self.acquired {
+        return DIERR_NOTACQUIRED
+    }
+    count := int(pdwInOut^)
+    arr := ([^]DIDEVICEOBJECTDATA)(rgdod)[:count]
+    for ev in arr {
+        canonical := ev.dwOfs
+        if self.data_format.is_custom {
+            if c, _, ok := custom_to_canonical_offset(&self.data_format, self.kind, ev.dwOfs); ok {
+                canonical = c
+            }
+        }
+        switch self.kind {
+        case .Keyboard:
+            if canonical < 256 {
+                self.kbd_state.keys[canonical] = u8(ev.dwData & 0x80)
+            }
+        case .Mouse:
+            if canonical == 0 { self.mouse_state.dx = i32(ev.dwData) }
+            else if canonical == 4 { self.mouse_state.dy = i32(ev.dwData) }
+            else if canonical == 8 { self.mouse_state.dz = i32(ev.dwData) }
+            else if canonical >= 12 && canonical < 20 { self.mouse_state.buttons[canonical - 12] = u8(ev.dwData & 0x80) }
+        case .Gamepad:
+            if canonical >= 48 && canonical < 48 + 128 {
+                idx := int(canonical - 48)
+                self.ds_state.extra_buttons[idx] = u8(ev.dwData & 0x80)
+                if idx < 14 { self.ds_state.buttons[idx] = u8(ev.dwData & 0x80) }
+            }
+        case .Unknown:
+        }
     }
     return DI_OK
 }
 
 @(private)
+matches_obj_filter :: proc "contextless" (dwType: DWORD, fl: DWORD) -> bool {
+    if fl == DIDFT_ALL {
+        return true
+    }
+    type_mask := fl & 0xFF
+    if type_mask != 0 && (dwType & type_mask) == 0 {
+        return false
+    }
+    if (fl & DIDFT_FFACTUATOR) != 0 && (dwType & DIDFT_FFACTUATOR) == 0 {
+        return false
+    }
+    if (fl & DIDFT_FFEFFECTTRIGGER) != 0 && (dwType & DIDFT_FFEFFECTTRIGGER) == 0 {
+        return false
+    }
+    if (fl & DIDFT_COLLECTION) != 0 && (dwType & DIDFT_COLLECTION) == 0 {
+        return false
+    }
+    if (fl & DIDFT_NODATA) != 0 && (dwType & DIDFT_NODATA) == 0 {
+        return false
+    }
+    return true
+}
+
+@(private)
+format_key_name_ascii :: proc(dik: u8, dst: []u8) {
+    wbuf: [64]u16
+    n := b.platform_get_key_name(dik, wbuf[:])
+    if n > 0 {
+        limit := min(n, len(dst) - 1)
+        for i in 0 ..< limit {
+            dst[i] = u8(wbuf[i]) if wbuf[i] < 0x80 else '?'
+        }
+        dst[limit] = 0
+        return
+    }
+    copy_ascii_name(dst, "Key")
+}
+
+@(private)
 dev8_enum_objects_a :: proc "stdcall" (self: ^DirectInputDevice8_Impl, cb: DIENUMDEVICEOBJECTSCALLBACKA, ref: LPVOID, fl: DWORD) -> HRESULT {
+    context = runtime.default_context()
     if cb == nil { return E_POINTER }
     switch self.kind {
     case .Gamepad:
-        if fl == DIDFT_ALL || (fl & DIDFT_AXIS) != 0 {
-            for a, i in g_gamepad_axes {
-                obj := DIDEVICEOBJECTINSTANCEA{dwSize = size_of(DIDEVICEOBJECTINSTANCEA), guidType = a.guid, dwOfs = a.ofs, dwType = DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(u32(i))}
-                copy_ascii_name(obj.tszName[:], a.name)
-                if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
+        axis_count := int(self.num_axes)
+        if axis_count <= 0 { axis_count = 6 }
+        if axis_count > len(g_gamepad_axes) { axis_count = len(g_gamepad_axes) }
+        for i in 0 ..< axis_count {
+            a := g_gamepad_axes[i]
+            dt := DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(u32(i))
+            if self.has_ff && i < 2 { dt |= DIDFT_FFACTUATOR }
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEA{
+                dwSize = size_of(DIDEVICEOBJECTINSTANCEA),
+                guidType = a.guid,
+                dwOfs = a.ofs,
+                dwType = dt,
+                dwFlags = (DIDOI_FFACTUATOR if (self.has_ff && i < 2) else 0),
+                dwFFMaxForce = 10000 if (self.has_ff && i < 2) else 0,
+                dwFFForceResolution = 256 if (self.has_ff && i < 2) else 0,
+                wUsagePage = 0x01,
+                wUsage = a.usage,
             }
+            copy_ascii_name(obj.tszName[:], a.name)
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
-        if fl == DIDFT_ALL || (fl & DIDFT_POV) != 0 {
-            obj := DIDEVICEOBJECTINSTANCEA{dwSize = size_of(DIDEVICEOBJECTINSTANCEA), guidType = GUID_POV, dwOfs = 32, dwType = DIDFT_POV | DIDFT_MAKEINSTANCE(0)}
+        pov_count := int(self.num_povs)
+        if pov_count <= 0 { pov_count = 1 }
+        if pov_count > 4 { pov_count = 4 }
+        for i in 0 ..< pov_count {
+            dt := DIDFT_POV | DIDFT_MAKEINSTANCE(u32(i))
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEA{
+                dwSize = size_of(DIDEVICEOBJECTINSTANCEA),
+                guidType = GUID_POV,
+                dwOfs = DWORD(32 + i*4),
+                dwType = dt,
+                wUsagePage = 0x01,
+                wUsage = 0x39,
+            }
             copy_ascii_name(obj.tszName[:], "D-Pad")
             if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
-        if fl == DIDFT_ALL || (fl & DIDFT_BUTTON) != 0 {
-            for name, i in g_ds4_button_names {
-                obj := DIDEVICEOBJECTINSTANCEA{dwSize = size_of(DIDEVICEOBJECTINSTANCEA), guidType = GUID_Button, dwOfs = DWORD(48 + i), dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(i))}
-                copy_ascii_name(obj.tszName[:], name)
-                if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
+        btn_count := int(self.num_buttons)
+        if btn_count <= 0 { btn_count = 14 }
+        if btn_count > 128 { btn_count = 128 }
+        for i in 0 ..< btn_count {
+            dt := DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(i))
+            if self.has_ff && i < 2 { dt |= DIDFT_FFEFFECTTRIGGER }
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEA{
+                dwSize = size_of(DIDEVICEOBJECTINSTANCEA),
+                guidType = GUID_Button,
+                dwOfs = DWORD(48 + i),
+                dwType = dt,
+                dwFlags = (DIDOI_FFEFFECTTRIGGER if (self.has_ff && i < 2) else 0),
+                wUsagePage = 0x09,
+                wUsage = WORD(i + 1),
             }
+            if i < len(g_ds4_button_names) && (self.ds_model == .DualShock4 || self.ds_model == .DualSense) {
+                copy_ascii_name(obj.tszName[:], g_ds4_button_names[i])
+            } else {
+                copy_ascii_name(obj.tszName[:], "Button")
+            }
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
     case .Mouse:
-        if fl == DIDFT_ALL || (fl & DIDFT_AXIS) != 0 {
-            for a, i in g_mouse_axes {
-                obj := DIDEVICEOBJECTINSTANCEA{dwSize = size_of(DIDEVICEOBJECTINSTANCEA), guidType = a.guid, dwOfs = a.ofs, dwType = DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(u32(i))}
-                copy_ascii_name(obj.tszName[:], a.name)
-                if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
-            }
+        for a, i in g_mouse_axes {
+            dt := DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(u32(i))
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEA{dwSize = size_of(DIDEVICEOBJECTINSTANCEA), guidType = a.guid, dwOfs = a.ofs, dwType = dt, wUsagePage = 0x01, wUsage = a.usage}
+            copy_ascii_name(obj.tszName[:], a.name)
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
-        if fl == DIDFT_ALL || (fl & DIDFT_BUTTON) != 0 {
-            for i in 0 ..< 8 {
-                obj := DIDEVICEOBJECTINSTANCEA{dwSize = size_of(DIDEVICEOBJECTINSTANCEA), guidType = GUID_Button, dwOfs = DWORD(12 + i), dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(i))}
-                copy_ascii_name(obj.tszName[:], "Mouse Button")
-                if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
-            }
+        for i in 0 ..< 8 {
+            dt := DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(i))
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEA{dwSize = size_of(DIDEVICEOBJECTINSTANCEA), guidType = GUID_Button, dwOfs = DWORD(12 + i), dwType = dt, wUsagePage = 0x09, wUsage = WORD(i + 1)}
+            copy_ascii_name(obj.tszName[:], "Mouse Button")
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
-    case .Keyboard, .Unknown:
+    case .Keyboard:
+        for dik in g_kbd_enum_diks {
+            dt := DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(dik))
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEA{dwSize = size_of(DIDEVICEOBJECTINSTANCEA), guidType = GUID_Key, dwOfs = DWORD(dik), dwType = dt, wUsagePage = 0x07}
+            format_key_name_ascii(dik, obj.tszName[:])
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
+        }
+    case .Unknown:
     }
     return DI_OK
 }
 
 @(private)
 dev8_enum_objects_w :: proc "stdcall" (self: ^DirectInputDevice8_Impl, cb: DIENUMDEVICEOBJECTSCALLBACKW, ref: LPVOID, fl: DWORD) -> HRESULT {
+    context = runtime.default_context()
     if cb == nil { return E_POINTER }
     switch self.kind {
     case .Gamepad:
-        if fl == DIDFT_ALL || (fl & DIDFT_AXIS) != 0 {
-            for a, i in g_gamepad_axes {
-                obj := DIDEVICEOBJECTINSTANCEW{dwSize = size_of(DIDEVICEOBJECTINSTANCEW), guidType = a.guid, dwOfs = a.ofs, dwType = DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(u32(i))}
-                copy_utf16_name(obj.tszName[:], a.name)
-                if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
+        axis_count := int(self.num_axes)
+        if axis_count <= 0 { axis_count = 6 }
+        if axis_count > len(g_gamepad_axes) { axis_count = len(g_gamepad_axes) }
+        for i in 0 ..< axis_count {
+            a := g_gamepad_axes[i]
+            dt := DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(u32(i))
+            if self.has_ff && i < 2 { dt |= DIDFT_FFACTUATOR }
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEW{
+                dwSize = size_of(DIDEVICEOBJECTINSTANCEW),
+                guidType = a.guid,
+                dwOfs = a.ofs,
+                dwType = dt,
+                dwFlags = (DIDOI_FFACTUATOR if (self.has_ff && i < 2) else 0),
+                dwFFMaxForce = 10000 if (self.has_ff && i < 2) else 0,
+                dwFFForceResolution = 256 if (self.has_ff && i < 2) else 0,
+                wUsagePage = 0x01,
+                wUsage = a.usage,
             }
+            copy_utf16_name(obj.tszName[:], a.name)
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
-        if fl == DIDFT_ALL || (fl & DIDFT_POV) != 0 {
-            obj := DIDEVICEOBJECTINSTANCEW{dwSize = size_of(DIDEVICEOBJECTINSTANCEW), guidType = GUID_POV, dwOfs = 32, dwType = DIDFT_POV | DIDFT_MAKEINSTANCE(0)}
+        pov_count := int(self.num_povs)
+        if pov_count <= 0 { pov_count = 1 }
+        if pov_count > 4 { pov_count = 4 }
+        for i in 0 ..< pov_count {
+            dt := DIDFT_POV | DIDFT_MAKEINSTANCE(u32(i))
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEW{dwSize = size_of(DIDEVICEOBJECTINSTANCEW), guidType = GUID_POV, dwOfs = DWORD(32 + i*4), dwType = dt, wUsagePage = 0x01, wUsage = 0x39}
             copy_utf16_name(obj.tszName[:], "D-Pad")
             if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
-        if fl == DIDFT_ALL || (fl & DIDFT_BUTTON) != 0 {
-            for name, i in g_ds4_button_names {
-                obj := DIDEVICEOBJECTINSTANCEW{dwSize = size_of(DIDEVICEOBJECTINSTANCEW), guidType = GUID_Button, dwOfs = DWORD(48 + i), dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(i))}
-                copy_utf16_name(obj.tszName[:], name)
-                if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
+        btn_count := int(self.num_buttons)
+        if btn_count <= 0 { btn_count = 14 }
+        if btn_count > 128 { btn_count = 128 }
+        for i in 0 ..< btn_count {
+            dt := DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(i))
+            if self.has_ff && i < 2 { dt |= DIDFT_FFEFFECTTRIGGER }
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEW{
+                dwSize = size_of(DIDEVICEOBJECTINSTANCEW),
+                guidType = GUID_Button,
+                dwOfs = DWORD(48 + i),
+                dwType = dt,
+                dwFlags = (DIDOI_FFEFFECTTRIGGER if (self.has_ff && i < 2) else 0),
+                wUsagePage = 0x09,
+                wUsage = WORD(i + 1),
             }
+            if i < len(g_ds4_button_names) && (self.ds_model == .DualShock4 || self.ds_model == .DualSense) {
+                copy_utf16_name(obj.tszName[:], g_ds4_button_names[i])
+            } else {
+                copy_utf16_name(obj.tszName[:], "Button")
+            }
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
     case .Mouse:
-        if fl == DIDFT_ALL || (fl & DIDFT_AXIS) != 0 {
-            for a, i in g_mouse_axes {
-                obj := DIDEVICEOBJECTINSTANCEW{dwSize = size_of(DIDEVICEOBJECTINSTANCEW), guidType = a.guid, dwOfs = a.ofs, dwType = DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(u32(i))}
-                copy_utf16_name(obj.tszName[:], a.name)
-                if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
-            }
+        for a, i in g_mouse_axes {
+            dt := DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(u32(i))
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEW{dwSize = size_of(DIDEVICEOBJECTINSTANCEW), guidType = a.guid, dwOfs = a.ofs, dwType = dt, wUsagePage = 0x01, wUsage = a.usage}
+            copy_utf16_name(obj.tszName[:], a.name)
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
-        if fl == DIDFT_ALL || (fl & DIDFT_BUTTON) != 0 {
-            for i in 0 ..< 8 {
-                obj := DIDEVICEOBJECTINSTANCEW{dwSize = size_of(DIDEVICEOBJECTINSTANCEW), guidType = GUID_Button, dwOfs = DWORD(12 + i), dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(i))}
-                copy_utf16_name(obj.tszName[:], "Mouse Button")
-                if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
-            }
+        for i in 0 ..< 8 {
+            dt := DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(i))
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEW{dwSize = size_of(DIDEVICEOBJECTINSTANCEW), guidType = GUID_Button, dwOfs = DWORD(12 + i), dwType = dt, wUsagePage = 0x09, wUsage = WORD(i + 1)}
+            copy_utf16_name(obj.tszName[:], "Mouse Button")
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
         }
-    case .Keyboard, .Unknown:
+    case .Keyboard:
+        for dik in g_kbd_enum_diks {
+            dt := DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(dik))
+            if !matches_obj_filter(dt, fl) { continue }
+            obj := DIDEVICEOBJECTINSTANCEW{dwSize = size_of(DIDEVICEOBJECTINSTANCEW), guidType = GUID_Key, dwOfs = DWORD(dik), dwType = dt, wUsagePage = 0x07}
+            wlen := b.platform_get_key_name(dik, obj.tszName[:])
+            if wlen == 0 {
+                copy_utf16_name(obj.tszName[:], "Key")
+            }
+            if cb(&obj, ref) == DIENUM_STOP { return DI_OK }
+        }
+    case .Unknown:
     }
     return DI_OK
 }
 
 @(private)
 dev8_get_object_info_a :: proc "stdcall" (self: ^DirectInputDevice8_Impl, out: ^DIDEVICEOBJECTINSTANCEA, obj: DWORD, how: DWORD) -> HRESULT {
+    context = runtime.default_context()
     if out == nil || out.dwSize < size_of(DIDEVICEOBJECTINSTANCEA) { return DIERR_INVALIDPARAM }
     sz := out.dwSize
     out^ = {}
     out.dwSize = sz
-    if self.kind == .Gamepad && how == DIPH_BYOFFSET {
+
+    canonical, ok := props_resolve_offset(self.kind, &self.data_format, obj, how)
+    if !ok || how == DIPH_DEVICE {
+        return DIERR_OBJECTNOTFOUND
+    }
+    out_ofs := canonical
+    if self.data_format.is_custom {
+        if mapped, mok := canonical_to_custom_offset(&self.data_format, self.kind, canonical); mok {
+            out_ofs = mapped
+        }
+    }
+    switch self.kind {
+    case .Gamepad:
         for a, i in g_gamepad_axes {
-            if a.ofs == obj {
+            if a.ofs == canonical {
                 out.guidType = a.guid
-                out.dwOfs = a.ofs
-                out.dwType = DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(u32(i))
+                out.dwOfs = out_ofs
+                out.dwType = DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(u32(i)) | (DIDFT_FFACTUATOR if (self.has_ff && i < 2) else 0)
+                out.wUsagePage = 0x01
+                out.wUsage = a.usage
                 copy_ascii_name(out.tszName[:], a.name)
                 return DI_OK
             }
         }
-        if obj == 32 {
+        if canonical >= 32 && canonical < 48 && (canonical - 32) % 4 == 0 {
+            idx := (canonical - 32) / 4
             out.guidType = GUID_POV
-            out.dwOfs = 32
-            out.dwType = DIDFT_POV | DIDFT_MAKEINSTANCE(0)
+            out.dwOfs = out_ofs
+            out.dwType = DIDFT_POV | DIDFT_MAKEINSTANCE(idx)
+            out.wUsagePage = 0x01
+            out.wUsage = 0x39
             copy_ascii_name(out.tszName[:], "D-Pad")
             return DI_OK
         }
-        if obj >= 48 && obj < 48 + u32(len(g_ds4_button_names)) {
-            idx := int(obj - 48)
+        if canonical >= 48 && canonical < 48 + 128 {
+            idx := int(canonical - 48)
             out.guidType = GUID_Button
-            out.dwOfs = obj
+            out.dwOfs = out_ofs
             out.dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(idx))
-            copy_ascii_name(out.tszName[:], g_ds4_button_names[idx])
+            out.wUsagePage = 0x09
+            out.wUsage = WORD(idx + 1)
+            if idx < len(g_ds4_button_names) && (self.ds_model == .DualShock4 || self.ds_model == .DualSense) {
+                copy_ascii_name(out.tszName[:], g_ds4_button_names[idx])
+            } else {
+                copy_ascii_name(out.tszName[:], "Button")
+            }
             return DI_OK
         }
+    case .Mouse:
+        for a, i in g_mouse_axes {
+            if a.ofs == canonical {
+                out.guidType = a.guid
+                out.dwOfs = out_ofs
+                out.dwType = DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(u32(i))
+                out.wUsagePage = 0x01
+                out.wUsage = a.usage
+                copy_ascii_name(out.tszName[:], a.name)
+                return DI_OK
+            }
+        }
+        if canonical >= 12 && canonical < 20 {
+            idx := canonical - 12
+            out.guidType = GUID_Button
+            out.dwOfs = out_ofs
+            out.dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(idx)
+            out.wUsagePage = 0x09
+            out.wUsage = WORD(idx + 1)
+            copy_ascii_name(out.tszName[:], "Mouse Button")
+            return DI_OK
+        }
+    case .Keyboard:
+        if canonical < 256 {
+            out.guidType = GUID_Key
+            out.dwOfs = out_ofs
+            out.dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(canonical)
+            out.wUsagePage = 0x07
+            format_key_name_ascii(u8(canonical), out.tszName[:])
+            return DI_OK
+        }
+    case .Unknown:
     }
     return DIERR_OBJECTNOTFOUND
 }
 
 @(private)
 dev8_get_object_info_w :: proc "stdcall" (self: ^DirectInputDevice8_Impl, out: ^DIDEVICEOBJECTINSTANCEW, obj: DWORD, how: DWORD) -> HRESULT {
+    context = runtime.default_context()
     if out == nil || out.dwSize < size_of(DIDEVICEOBJECTINSTANCEW) { return DIERR_INVALIDPARAM }
     sz := out.dwSize
     out^ = {}
     out.dwSize = sz
-    if self.kind == .Gamepad && how == DIPH_BYOFFSET {
+
+    canonical, ok := props_resolve_offset(self.kind, &self.data_format, obj, how)
+    if !ok || how == DIPH_DEVICE {
+        return DIERR_OBJECTNOTFOUND
+    }
+    out_ofs := canonical
+    if self.data_format.is_custom {
+        if mapped, mok := canonical_to_custom_offset(&self.data_format, self.kind, canonical); mok {
+            out_ofs = mapped
+        }
+    }
+    switch self.kind {
+    case .Gamepad:
         for a, i in g_gamepad_axes {
-            if a.ofs == obj {
+            if a.ofs == canonical {
                 out.guidType = a.guid
-                out.dwOfs = a.ofs
-                out.dwType = DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(u32(i))
+                out.dwOfs = out_ofs
+                out.dwType = DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(u32(i)) | (DIDFT_FFACTUATOR if (self.has_ff && i < 2) else 0)
+                out.wUsagePage = 0x01
+                out.wUsage = a.usage
                 copy_utf16_name(out.tszName[:], a.name)
                 return DI_OK
             }
         }
-        if obj == 32 {
+        if canonical >= 32 && canonical < 48 && (canonical - 32) % 4 == 0 {
+            idx := (canonical - 32) / 4
             out.guidType = GUID_POV
-            out.dwOfs = 32
-            out.dwType = DIDFT_POV | DIDFT_MAKEINSTANCE(0)
+            out.dwOfs = out_ofs
+            out.dwType = DIDFT_POV | DIDFT_MAKEINSTANCE(idx)
+            out.wUsagePage = 0x01
+            out.wUsage = 0x39
             copy_utf16_name(out.tszName[:], "D-Pad")
             return DI_OK
         }
-        if obj >= 48 && obj < 48 + u32(len(g_ds4_button_names)) {
-            idx := int(obj - 48)
+        if canonical >= 48 && canonical < 48 + 128 {
+            idx := int(canonical - 48)
             out.guidType = GUID_Button
-            out.dwOfs = obj
+            out.dwOfs = out_ofs
             out.dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(u32(idx))
-            copy_utf16_name(out.tszName[:], g_ds4_button_names[idx])
+            out.wUsagePage = 0x09
+            out.wUsage = WORD(idx + 1)
+            if idx < len(g_ds4_button_names) && (self.ds_model == .DualShock4 || self.ds_model == .DualSense) {
+                copy_utf16_name(out.tszName[:], g_ds4_button_names[idx])
+            } else {
+                copy_utf16_name(out.tszName[:], "Button")
+            }
             return DI_OK
         }
+    case .Mouse:
+        for a, i in g_mouse_axes {
+            if a.ofs == canonical {
+                out.guidType = a.guid
+                out.dwOfs = out_ofs
+                out.dwType = DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(u32(i))
+                out.wUsagePage = 0x01
+                out.wUsage = a.usage
+                copy_utf16_name(out.tszName[:], a.name)
+                return DI_OK
+            }
+        }
+        if canonical >= 12 && canonical < 20 {
+            idx := canonical - 12
+            out.guidType = GUID_Button
+            out.dwOfs = out_ofs
+            out.dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(idx)
+            out.wUsagePage = 0x09
+            out.wUsage = WORD(idx + 1)
+            copy_utf16_name(out.tszName[:], "Mouse Button")
+            return DI_OK
+        }
+    case .Keyboard:
+        if canonical < 256 {
+            out.guidType = GUID_Key
+            out.dwOfs = out_ofs
+            out.dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(canonical)
+            out.wUsagePage = 0x07
+            if b.platform_get_key_name(u8(canonical), out.tszName[:]) == 0 {
+                copy_utf16_name(out.tszName[:], "Key")
+            }
+            return DI_OK
+        }
+    case .Unknown:
     }
     return DIERR_OBJECTNOTFOUND
-}
-
-@(private)
-dev8_enum_effects_a :: proc "stdcall" (self: ^DirectInputDevice8_Impl, cb: DIENUMEFFECTSCALLBACKA, ref: LPVOID, t: DWORD) -> HRESULT {
-    if cb == nil { return E_POINTER }
-    if self.kind != .Gamepad { return DI_OK }
-    effs := [2]struct{ guid: GUID, typ: DWORD, name: string }{
-        {GUID_ConstantForce, DIEFT_CONSTANTFORCE, "Constant Force"},
-        {GUID_Sine,          DIEFT_PERIODIC,      "Sine Wave"},
-    }
-    for e in effs {
-        if t == 0 || (t & 0xFF) == e.typ {
-            info := DIEFFECTINFOA{dwSize = size_of(DIEFFECTINFOA), guid = e.guid, dwEffType = e.typ}
-            copy_ascii_name(info.tszName[:], e.name)
-            if cb(&info, ref) == DIENUM_STOP { return DI_OK }
-        }
-    }
-    return DI_OK
-}
-
-@(private)
-dev8_enum_effects_w :: proc "stdcall" (self: ^DirectInputDevice8_Impl, cb: DIENUMEFFECTSCALLBACKW, ref: LPVOID, t: DWORD) -> HRESULT {
-    if cb == nil { return E_POINTER }
-    if self.kind != .Gamepad { return DI_OK }
-    effs := [2]struct{ guid: GUID, typ: DWORD, name: string }{
-        {GUID_ConstantForce, DIEFT_CONSTANTFORCE, "Constant Force"},
-        {GUID_Sine,          DIEFT_PERIODIC,      "Sine Wave"},
-    }
-    for e in effs {
-        if t == 0 || (t & 0xFF) == e.typ {
-            info := DIEFFECTINFOW{dwSize = size_of(DIEFFECTINFOW), guid = e.guid, dwEffType = e.typ}
-            copy_utf16_name(info.tszName[:], e.name)
-            if cb(&info, ref) == DIENUM_STOP { return DI_OK }
-        }
-    }
-    return DI_OK
-}
-
-@(private)
-dev8_get_effect_info_a :: proc "stdcall" (out: ^DIEFFECTINFOA, g: REFGUID) -> HRESULT {
-    if out == nil || g == nil || out.dwSize < size_of(DIEFFECTINFOA) { return DIERR_INVALIDPARAM }
-    if g^ == GUID_ConstantForce {
-        out.guid = GUID_ConstantForce
-        out.dwEffType = DIEFT_CONSTANTFORCE
-        copy_ascii_name(out.tszName[:], "Constant Force")
-        return DI_OK
-    }
-    if g^ == GUID_Sine {
-        out.guid = GUID_Sine
-        out.dwEffType = DIEFT_PERIODIC
-        copy_ascii_name(out.tszName[:], "Sine Wave")
-        return DI_OK
-    }
-    return DIERR_OBJECTNOTFOUND
-}
-
-@(private)
-dev8_get_effect_info_w :: proc "stdcall" (out: ^DIEFFECTINFOW, g: REFGUID) -> HRESULT {
-    if out == nil || g == nil || out.dwSize < size_of(DIEFFECTINFOW) { return DIERR_INVALIDPARAM }
-    if g^ == GUID_ConstantForce {
-        out.guid = GUID_ConstantForce
-        out.dwEffType = DIEFT_CONSTANTFORCE
-        copy_utf16_name(out.tszName[:], "Constant Force")
-        return DI_OK
-    }
-    if g^ == GUID_Sine {
-        out.guid = GUID_Sine
-        out.dwEffType = DIEFT_PERIODIC
-        copy_utf16_name(out.tszName[:], "Sine Wave")
-        return DI_OK
-    }
-    return DIERR_OBJECTNOTFOUND
-}
-
-@(private)
-apply_effect_params :: proc "contextless" (eff: ^DirectInputEffect_Impl, p: LPVOID, flags: DWORD) {
-    if p == nil {
-        return
-    }
-    pe := cast(^DIEFFECT)p
-    if pe.dwSize < size_of(DIEFFECT) {
-        return
-    }
-    if flags == 0 || (flags & DIEP_GAIN) != 0 {
-        eff.gain = min(pe.dwGain, 10000)
-    }
-    if (flags == 0 || (flags & DIEP_TYPESPECIFICPARAMS) != 0) && pe.lpvTypeSpecificParams != nil {
-        if eff.guid == GUID_ConstantForce && pe.cbTypeSpecificParams >= size_of(DICONSTANTFORCE) {
-            cf := cast(^DICONSTANTFORCE)pe.lpvTypeSpecificParams
-            mag := cf.lMagnitude if cf.lMagnitude >= 0 else -cf.lMagnitude
-            eff.magnitude = min(DWORD(mag), 10000)
-        } else if eff.guid == GUID_Sine && pe.cbTypeSpecificParams >= size_of(DIPERIODIC) {
-            per := cast(^DIPERIODIC)pe.lpvTypeSpecificParams
-            eff.magnitude = min(per.dwMagnitude, 10000)
-        }
-    }
 }
 
 @(private)
 dev8_create_effect :: proc(self: ^DirectInputDevice8_Impl, rguid: REFGUID, params: LPVOID, ppdeff: ^^IDirectInputEffect) -> HRESULT {
     if rguid == nil || ppdeff == nil { return E_POINTER }
     ppdeff^ = nil
+    if _, ok := ff_lookup_effect_meta(rguid^); !ok {
+        return DIERR_DEVICENOTREG
+    }
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
     eff := new(DirectInputEffect_Impl)
     eff.iface.lpVtbl = &g_effect_vtbl
     eff.ref_count = 1
-    eff.device    = self
-    eff.guid      = rguid^
-    eff.gain      = 10000
-    eff.magnitude = 10000
+    eff.device = self
+    ff_init_default_params(&eff.state, rguid^)
     if params != nil {
-        apply_effect_params(eff, params, 0)
+        hr := ff_apply_params(&eff.state, params, 0)
+        if DI_FAILED(hr) {
+            ff_destroy_playback_state(&eff.state)
+            free(eff)
+            return hr
+        }
     }
+    ff_register_effect(&self.ff, &eff.iface, &eff.state)
     sync.atomic_add(&self.ref_count, 1)
     sync.atomic_add(&g_live_objects, 1)
     ppdeff^ = &eff.iface
+    return DI_OK
+}
+
+@(private)
+dev8_send_ff_command :: proc(self: ^DirectInputDevice8_Impl, fl: DWORD) -> HRESULT {
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+    now_ms := b.platform_tick_ms()
+    if (fl & DISFFC_SETACTUATORSON) != 0 { self.ff.actuators_on = true }
+    if (fl & DISFFC_SETACTUATORSOFF) != 0 { self.ff.actuators_on = false }
+    if (fl & DISFFC_PAUSE) != 0 { ff_pause(&self.ff, now_ms) }
+    if (fl & DISFFC_CONTINUE) != 0 { ff_continue(&self.ff, now_ms) }
+    if (fl & DISFFC_RESET) != 0 {
+        ff_reset(&self.ff)
+        ff_build_and_push_output(&self.ff, self.ds_model, self.ds_state.transport, self.plat_handle, 0, 0)
+        return DI_OK
+    }
+    if (fl & (DISFFC_STOPALL | DISFFC_SETACTUATORSOFF)) != 0 {
+        if (fl & DISFFC_STOPALL) != 0 {
+            ff_stop_all(&self.ff)
+        }
+        ff_build_and_push_output(&self.ff, self.ds_model, self.ds_state.transport, self.plat_handle, 0, 0)
+        return DI_OK
+    }
+    if (fl & (DISFFC_PAUSE | DISFFC_CONTINUE | DISFFC_SETACTUATORSON)) != 0 {
+        sx := (f64(self.ds_state.left_x) - 127.5) / 127.5
+        sy := (f64(self.ds_state.left_y) - 127.5) / 127.5
+        weak, strong, _ := ff_evaluate_motors(&self.ff, now_ms, sx, sy, 0, 0, self.props.ff_gain)
+        ff_build_and_push_output(&self.ff, self.ds_model, self.ds_state.transport, self.plat_handle, weak, strong)
+    }
     return DI_OK
 }
 
@@ -1718,44 +2238,33 @@ dev8_create_effect :: proc(self: ^DirectInputDevice8_Impl, rguid: REFGUID, param
 @(private) dev8a_release :: proc "stdcall" (this: ^IDirectInputDevice8A) -> DWORD { context = runtime.default_context(); return dev8_release(dev8_from_a(this)) }
 @(private) dev8a_get_capabilities :: proc "stdcall" (this: ^IDirectInputDevice8A, caps: ^DIDEVCAPS) -> HRESULT { return dev8_get_caps(dev8_from_a(this), caps) }
 @(private) dev8a_enum_objects :: proc "stdcall" (this: ^IDirectInputDevice8A, cb: DIENUMDEVICEOBJECTSCALLBACKA, ref: LPVOID, fl: DWORD) -> HRESULT { return dev8_enum_objects_a(dev8_from_a(this), cb, ref, fl) }
-@(private) dev8a_get_property :: proc "stdcall" (this: ^IDirectInputDevice8A, p: uintptr, h: ^DIPROPHEADER) -> HRESULT { return dev8_get_prop(dev8_from_a(this), p, h) }
-@(private) dev8a_set_property :: proc "stdcall" (this: ^IDirectInputDevice8A, p: uintptr, h: ^DIPROPHEADER) -> HRESULT { return dev8_set_prop(dev8_from_a(this), p, h) }
+@(private) dev8a_get_property :: proc "stdcall" (this: ^IDirectInputDevice8A, p: uintptr, h: ^DIPROPHEADER) -> HRESULT { context = runtime.default_context(); return dev8_get_prop(dev8_from_a(this), p, h) }
+@(private) dev8a_set_property :: proc "stdcall" (this: ^IDirectInputDevice8A, p: uintptr, h: ^DIPROPHEADER) -> HRESULT { context = runtime.default_context(); return dev8_set_prop(dev8_from_a(this), p, h) }
 @(private) dev8a_acquire :: proc "stdcall" (this: ^IDirectInputDevice8A) -> HRESULT { context = runtime.default_context(); return dev8_acquire(dev8_from_a(this)) }
 @(private) dev8a_unacquire :: proc "stdcall" (this: ^IDirectInputDevice8A) -> HRESULT { context = runtime.default_context(); return dev8_unacquire(dev8_from_a(this)) }
 @(private) dev8a_get_device_state :: proc "stdcall" (this: ^IDirectInputDevice8A, cb: DWORD, data: LPVOID) -> HRESULT { context = runtime.default_context(); return dev8_get_state(dev8_from_a(this), cb, data) }
 @(private) dev8a_get_device_data :: proc "stdcall" (this: ^IDirectInputDevice8A, cb: DWORD, rg: [^]DIDEVICEOBJECTDATA, n: ^DWORD, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_get_data(dev8_from_a(this), cb, rg, n, fl) }
-@(private) dev8a_set_data_format :: proc "stdcall" (this: ^IDirectInputDevice8A, df: ^DIDATAFORMAT) -> HRESULT { context = runtime.default_context(); s := dev8_from_a(this); if s.acquired { return DIERR_OTHERAPPHASPRIO }; return compile_data_format(s.kind, df, &s.data_format) }
-@(private)
-dev8_send_ff_command :: proc(self: ^DirectInputDevice8_Impl, fl: DWORD) -> HRESULT {
-    if (fl & DISFFC_SETACTUATORSON) != 0 { self.ff_actuators = true }
-    if (fl & DISFFC_SETACTUATORSOFF) != 0 { self.ff_actuators = false }
-    if (fl & (DISFFC_STOPALL | DISFFC_RESET | DISFFC_SETACTUATORSOFF)) != 0 {
-        update_ds4_rumble_output(self, false, 0, 0)
-        push_ds4_rumble_to_hid(self)
-    }
-    return DI_OK
-}
-
+@(private) dev8a_set_data_format :: proc "stdcall" (this: ^IDirectInputDevice8A, df: ^DIDATAFORMAT) -> HRESULT { context = runtime.default_context(); return dev8_set_data_format(dev8_from_a(this), df) }
 @(private) dev8a_set_event_notification :: proc "stdcall" (this: ^IDirectInputDevice8A, h: HANDLE) -> HRESULT { context = runtime.default_context(); return dev8_set_event_notification(dev8_from_a(this), h) }
-@(private) dev8a_set_cooperative_level :: proc "stdcall" (this: ^IDirectInputDevice8A, hw: HWND, fl: DWORD) -> HRESULT { s := dev8_from_a(this); if s.acquired { return DIERR_OTHERAPPHASPRIO }; s.hwnd = hw; s.coop_flags = fl; return DI_OK }
+@(private) dev8a_set_cooperative_level :: proc "stdcall" (this: ^IDirectInputDevice8A, hw: HWND, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_set_coop_level(dev8_from_a(this), hw, fl) }
 @(private) dev8a_get_object_info :: proc "stdcall" (this: ^IDirectInputDevice8A, o: ^DIDEVICEOBJECTINSTANCEA, obj: DWORD, how: DWORD) -> HRESULT { return dev8_get_object_info_a(dev8_from_a(this), o, obj, how) }
 @(private) dev8a_get_device_info :: proc "stdcall" (this: ^IDirectInputDevice8A, d: ^DIDEVICEINSTANCEA) -> HRESULT { if d == nil || d.dwSize < size_of(DIDEVICEINSTANCEA) { return DIERR_INVALIDPARAM }; s := dev8_from_a(this); fill_device_instance_a(s.guid, s.kind, s.ds_model, d); return DI_OK }
-@(private) dev8a_run_control_panel :: proc "stdcall" (this: ^IDirectInputDevice8A, hw: HWND, fl: DWORD) -> HRESULT { return DI_OK }
-@(private) dev8a_initialize :: proc "stdcall" (this: ^IDirectInputDevice8A, h: HINSTANCE, v: DWORD, g: REFGUID) -> HRESULT { return DI_OK }
+@(private) dev8a_run_control_panel :: proc "stdcall" (this: ^IDirectInputDevice8A, hw: HWND, fl: DWORD) -> HRESULT { context = runtime.default_context(); _ = b.platform_open_control_panel(hw); return DI_OK }
+@(private) dev8a_initialize :: proc "stdcall" (this: ^IDirectInputDevice8A, h: HINSTANCE, v: DWORD, g: REFGUID) -> HRESULT { context = runtime.default_context(); return dev8_initialize(dev8_from_a(this), h, v, g) }
 @(private) dev8a_create_effect :: proc "stdcall" (this: ^IDirectInputDevice8A, g: REFGUID, e: LPVOID, pp: ^^IDirectInputEffect, o: ^IUnknown) -> HRESULT { context = runtime.default_context(); return dev8_create_effect(dev8_from_a(this), g, e, pp) }
-@(private) dev8a_enum_effects :: proc "stdcall" (this: ^IDirectInputDevice8A, cb: DIENUMEFFECTSCALLBACKA, ref: LPVOID, t: DWORD) -> HRESULT { return dev8_enum_effects_a(dev8_from_a(this), cb, ref, t) }
-@(private) dev8a_get_effect_info :: proc "stdcall" (this: ^IDirectInputDevice8A, i: ^DIEFFECTINFOA, g: REFGUID) -> HRESULT { return dev8_get_effect_info_a(i, g) }
-@(private) dev8a_get_ff_state :: proc "stdcall" (this: ^IDirectInputDevice8A, out: ^DWORD) -> HRESULT { if out == nil { return E_POINTER }; s := dev8_from_a(this); out^ = DIGFFS_EMPTY | (DIGFFS_ACTUATORSON if s.ff_actuators else DIGFFS_ACTUATORSOFF); return DI_OK }
+@(private) dev8a_enum_effects :: proc "stdcall" (this: ^IDirectInputDevice8A, cb: DIENUMEFFECTSCALLBACKA, ref: LPVOID, t: DWORD) -> HRESULT { s := dev8_from_a(this); if s.kind != .Gamepad { return DI_OK }; return ff_enum_effects_a(cb, ref, t) }
+@(private) dev8a_get_effect_info :: proc "stdcall" (this: ^IDirectInputDevice8A, i: ^DIEFFECTINFOA, g: REFGUID) -> HRESULT { return ff_get_effect_info_a(i, g) }
+@(private) dev8a_get_ff_state :: proc "stdcall" (this: ^IDirectInputDevice8A, out: ^DWORD) -> HRESULT { if out == nil { return E_POINTER }; s := dev8_from_a(this); sync.mutex_lock(&s.lock); out^ = ff_get_ff_state(&s.ff); sync.mutex_unlock(&s.lock); return DI_OK }
 @(private) dev8a_send_ff_command :: proc "stdcall" (this: ^IDirectInputDevice8A, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_send_ff_command(dev8_from_a(this), fl) }
-@(private) dev8a_enum_created_effects :: proc "stdcall" (this: ^IDirectInputDevice8A, cb: LPVOID, ref: LPVOID, fl: DWORD) -> HRESULT { return DI_OK }
-@(private) dev8a_escape :: proc "stdcall" (this: ^IDirectInputDevice8A, p: LPVOID) -> HRESULT { return E_NOTIMPL }
+@(private) dev8a_enum_created_effects :: proc "stdcall" (this: ^IDirectInputDevice8A, cb: LPVOID, ref: LPVOID, fl: DWORD) -> HRESULT { context = runtime.default_context(); s := dev8_from_a(this); return ff_enum_created_effects(&s.ff, cb, ref, fl) }
+@(private) dev8a_escape :: proc "stdcall" (this: ^IDirectInputDevice8A, p: LPVOID) -> HRESULT { context = runtime.default_context(); s := dev8_from_a(this); sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock); return ff_escape(&s.ff, s.ds_model, s.ds_state.transport, s.plat_handle, p) }
 @(private) dev8a_poll :: proc "stdcall" (this: ^IDirectInputDevice8A) -> HRESULT { context = runtime.default_context(); return dev8_poll(dev8_from_a(this)) }
-@(private) dev8a_send_device_data :: proc "stdcall" (this: ^IDirectInputDevice8A, cb: DWORD, r: LPVOID, n: ^DWORD, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8a_enum_effects_in_file :: proc "stdcall" (this: ^IDirectInputDevice8A, f: LPCSTR, p: LPVOID, ref: LPVOID, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8a_write_effect_to_file :: proc "stdcall" (this: ^IDirectInputDevice8A, f: LPCSTR, n: DWORD, r: LPVOID, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8a_build_action_map :: proc "stdcall" (this: ^IDirectInputDevice8A, a: LPVOID, u: LPCSTR, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8a_set_action_map :: proc "stdcall" (this: ^IDirectInputDevice8A, a: LPVOID, u: LPCSTR, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8a_get_image_info :: proc "stdcall" (this: ^IDirectInputDevice8A, i: LPVOID) -> HRESULT { return E_NOTIMPL }
+@(private) dev8a_send_device_data :: proc "stdcall" (this: ^IDirectInputDevice8A, cb: DWORD, r: LPVOID, n: ^DWORD, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_send_device_data(dev8_from_a(this), cb, r, n, fl) }
+@(private) dev8a_enum_effects_in_file :: proc "stdcall" (this: ^IDirectInputDevice8A, f: LPCSTR, p: LPVOID, ref: LPVOID, fl: DWORD) -> HRESULT { context = runtime.default_context(); return ff_enum_effects_in_file(cstr_to_str_temp(f), cast(DIENUMEFFECTSINFILECALLBACK)p, ref, fl) }
+@(private) dev8a_write_effect_to_file :: proc "stdcall" (this: ^IDirectInputDevice8A, f: LPCSTR, n: DWORD, r: LPVOID, fl: DWORD) -> HRESULT { context = runtime.default_context(); if r == nil && n > 0 { return E_POINTER }; entries := ([^]DIFILEEFFECT)(r)[:n] if r != nil else nil; return ff_write_effects_to_file(cstr_to_str_temp(f), entries, fl) }
+@(private) dev8a_build_action_map :: proc "stdcall" (this: ^IDirectInputDevice8A, a: LPVOID, u: LPCSTR, fl: DWORD) -> HRESULT { context = runtime.default_context(); s := dev8_from_a(this); sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock); return am_build_action_map_a(s.kind, s.guid, &s.props, &s.data_format, cast(^DIACTIONFORMATA)a, u, fl) }
+@(private) dev8a_set_action_map :: proc "stdcall" (this: ^IDirectInputDevice8A, a: LPVOID, u: LPCSTR, fl: DWORD) -> HRESULT { context = runtime.default_context(); s := dev8_from_a(this); sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock); return am_set_action_map_a(s.kind, &s.props, &s.data_format, cast(^DIACTIONFORMATA)a, u, fl) }
+@(private) dev8a_get_image_info :: proc "stdcall" (this: ^IDirectInputDevice8A, i: LPVOID) -> HRESULT { context = runtime.default_context(); s := dev8_from_a(this); return am_get_image_info_a(s.kind, cast(^DIDEVICEIMAGEINFOHEADERA)i) }
 
 // ============================================================================
 // IDirectInputDevice8W vtable wrappers (slots 0..31)
@@ -1766,79 +2275,44 @@ dev8_send_ff_command :: proc(self: ^DirectInputDevice8_Impl, fl: DWORD) -> HRESU
 @(private) dev8w_release :: proc "stdcall" (this: ^IDirectInputDevice8W) -> DWORD { context = runtime.default_context(); return dev8_release(dev8_from_w(this)) }
 @(private) dev8w_get_capabilities :: proc "stdcall" (this: ^IDirectInputDevice8W, caps: ^DIDEVCAPS) -> HRESULT { return dev8_get_caps(dev8_from_w(this), caps) }
 @(private) dev8w_enum_objects :: proc "stdcall" (this: ^IDirectInputDevice8W, cb: DIENUMDEVICEOBJECTSCALLBACKW, ref: LPVOID, fl: DWORD) -> HRESULT { return dev8_enum_objects_w(dev8_from_w(this), cb, ref, fl) }
-@(private) dev8w_get_property :: proc "stdcall" (this: ^IDirectInputDevice8W, p: uintptr, h: ^DIPROPHEADER) -> HRESULT { return dev8_get_prop(dev8_from_w(this), p, h) }
-@(private) dev8w_set_property :: proc "stdcall" (this: ^IDirectInputDevice8W, p: uintptr, h: ^DIPROPHEADER) -> HRESULT { return dev8_set_prop(dev8_from_w(this), p, h) }
+@(private) dev8w_get_property :: proc "stdcall" (this: ^IDirectInputDevice8W, p: uintptr, h: ^DIPROPHEADER) -> HRESULT { context = runtime.default_context(); return dev8_get_prop(dev8_from_w(this), p, h) }
+@(private) dev8w_set_property :: proc "stdcall" (this: ^IDirectInputDevice8W, p: uintptr, h: ^DIPROPHEADER) -> HRESULT { context = runtime.default_context(); return dev8_set_prop(dev8_from_w(this), p, h) }
 @(private) dev8w_acquire :: proc "stdcall" (this: ^IDirectInputDevice8W) -> HRESULT { context = runtime.default_context(); return dev8_acquire(dev8_from_w(this)) }
 @(private) dev8w_unacquire :: proc "stdcall" (this: ^IDirectInputDevice8W) -> HRESULT { context = runtime.default_context(); return dev8_unacquire(dev8_from_w(this)) }
 @(private) dev8w_get_device_state :: proc "stdcall" (this: ^IDirectInputDevice8W, cb: DWORD, data: LPVOID) -> HRESULT { context = runtime.default_context(); return dev8_get_state(dev8_from_w(this), cb, data) }
 @(private) dev8w_get_device_data :: proc "stdcall" (this: ^IDirectInputDevice8W, cb: DWORD, rg: [^]DIDEVICEOBJECTDATA, n: ^DWORD, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_get_data(dev8_from_w(this), cb, rg, n, fl) }
-@(private) dev8w_set_data_format :: proc "stdcall" (this: ^IDirectInputDevice8W, df: ^DIDATAFORMAT) -> HRESULT { context = runtime.default_context(); s := dev8_from_w(this); if s.acquired { return DIERR_OTHERAPPHASPRIO }; return compile_data_format(s.kind, df, &s.data_format) }
+@(private) dev8w_set_data_format :: proc "stdcall" (this: ^IDirectInputDevice8W, df: ^DIDATAFORMAT) -> HRESULT { context = runtime.default_context(); return dev8_set_data_format(dev8_from_w(this), df) }
 @(private) dev8w_set_event_notification :: proc "stdcall" (this: ^IDirectInputDevice8W, h: HANDLE) -> HRESULT { context = runtime.default_context(); return dev8_set_event_notification(dev8_from_w(this), h) }
-@(private) dev8w_set_cooperative_level :: proc "stdcall" (this: ^IDirectInputDevice8W, hw: HWND, fl: DWORD) -> HRESULT { s := dev8_from_w(this); if s.acquired { return DIERR_OTHERAPPHASPRIO }; s.hwnd = hw; s.coop_flags = fl; return DI_OK }
+@(private) dev8w_set_cooperative_level :: proc "stdcall" (this: ^IDirectInputDevice8W, hw: HWND, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_set_coop_level(dev8_from_w(this), hw, fl) }
 @(private) dev8w_get_object_info :: proc "stdcall" (this: ^IDirectInputDevice8W, o: ^DIDEVICEOBJECTINSTANCEW, obj: DWORD, how: DWORD) -> HRESULT { return dev8_get_object_info_w(dev8_from_w(this), o, obj, how) }
 @(private) dev8w_get_device_info :: proc "stdcall" (this: ^IDirectInputDevice8W, d: ^DIDEVICEINSTANCEW) -> HRESULT { if d == nil || d.dwSize < size_of(DIDEVICEINSTANCEW) { return DIERR_INVALIDPARAM }; s := dev8_from_w(this); fill_device_instance_w(s.guid, s.kind, s.ds_model, d); return DI_OK }
-@(private) dev8w_run_control_panel :: proc "stdcall" (this: ^IDirectInputDevice8W, hw: HWND, fl: DWORD) -> HRESULT { return DI_OK }
-@(private) dev8w_initialize :: proc "stdcall" (this: ^IDirectInputDevice8W, h: HINSTANCE, v: DWORD, g: REFGUID) -> HRESULT { return DI_OK }
+@(private) dev8w_run_control_panel :: proc "stdcall" (this: ^IDirectInputDevice8W, hw: HWND, fl: DWORD) -> HRESULT { context = runtime.default_context(); _ = b.platform_open_control_panel(hw); return DI_OK }
+@(private) dev8w_initialize :: proc "stdcall" (this: ^IDirectInputDevice8W, h: HINSTANCE, v: DWORD, g: REFGUID) -> HRESULT { context = runtime.default_context(); return dev8_initialize(dev8_from_w(this), h, v, g) }
 @(private) dev8w_create_effect :: proc "stdcall" (this: ^IDirectInputDevice8W, g: REFGUID, e: LPVOID, pp: ^^IDirectInputEffect, o: ^IUnknown) -> HRESULT { context = runtime.default_context(); return dev8_create_effect(dev8_from_w(this), g, e, pp) }
-@(private) dev8w_enum_effects :: proc "stdcall" (this: ^IDirectInputDevice8W, cb: DIENUMEFFECTSCALLBACKW, ref: LPVOID, t: DWORD) -> HRESULT { return dev8_enum_effects_w(dev8_from_w(this), cb, ref, t) }
-@(private) dev8w_get_effect_info :: proc "stdcall" (this: ^IDirectInputDevice8W, i: ^DIEFFECTINFOW, g: REFGUID) -> HRESULT { return dev8_get_effect_info_w(i, g) }
-@(private) dev8w_get_ff_state :: proc "stdcall" (this: ^IDirectInputDevice8W, out: ^DWORD) -> HRESULT { if out == nil { return E_POINTER }; s := dev8_from_w(this); out^ = DIGFFS_EMPTY | (DIGFFS_ACTUATORSON if s.ff_actuators else DIGFFS_ACTUATORSOFF); return DI_OK }
+@(private) dev8w_enum_effects :: proc "stdcall" (this: ^IDirectInputDevice8W, cb: DIENUMEFFECTSCALLBACKW, ref: LPVOID, t: DWORD) -> HRESULT { s := dev8_from_w(this); if s.kind != .Gamepad { return DI_OK }; return ff_enum_effects_w(cb, ref, t) }
+@(private) dev8w_get_effect_info :: proc "stdcall" (this: ^IDirectInputDevice8W, i: ^DIEFFECTINFOW, g: REFGUID) -> HRESULT { return ff_get_effect_info_w(i, g) }
+@(private) dev8w_get_ff_state :: proc "stdcall" (this: ^IDirectInputDevice8W, out: ^DWORD) -> HRESULT { if out == nil { return E_POINTER }; s := dev8_from_w(this); sync.mutex_lock(&s.lock); out^ = ff_get_ff_state(&s.ff); sync.mutex_unlock(&s.lock); return DI_OK }
 @(private) dev8w_send_ff_command :: proc "stdcall" (this: ^IDirectInputDevice8W, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_send_ff_command(dev8_from_w(this), fl) }
-@(private) dev8w_enum_created_effects :: proc "stdcall" (this: ^IDirectInputDevice8W, cb: LPVOID, ref: LPVOID, fl: DWORD) -> HRESULT { return DI_OK }
-@(private) dev8w_escape :: proc "stdcall" (this: ^IDirectInputDevice8W, p: LPVOID) -> HRESULT { return E_NOTIMPL }
+@(private) dev8w_enum_created_effects :: proc "stdcall" (this: ^IDirectInputDevice8W, cb: LPVOID, ref: LPVOID, fl: DWORD) -> HRESULT { context = runtime.default_context(); s := dev8_from_w(this); return ff_enum_created_effects(&s.ff, cb, ref, fl) }
+@(private) dev8w_escape :: proc "stdcall" (this: ^IDirectInputDevice8W, p: LPVOID) -> HRESULT { context = runtime.default_context(); s := dev8_from_w(this); sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock); return ff_escape(&s.ff, s.ds_model, s.ds_state.transport, s.plat_handle, p) }
 @(private) dev8w_poll :: proc "stdcall" (this: ^IDirectInputDevice8W) -> HRESULT { context = runtime.default_context(); return dev8_poll(dev8_from_w(this)) }
-@(private) dev8w_send_device_data :: proc "stdcall" (this: ^IDirectInputDevice8W, cb: DWORD, r: LPVOID, n: ^DWORD, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8w_enum_effects_in_file :: proc "stdcall" (this: ^IDirectInputDevice8W, f: LPCWSTR, p: LPVOID, ref: LPVOID, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8w_write_effect_to_file :: proc "stdcall" (this: ^IDirectInputDevice8W, f: LPCWSTR, n: DWORD, r: LPVOID, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8w_build_action_map :: proc "stdcall" (this: ^IDirectInputDevice8W, a: LPVOID, u: LPCWSTR, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8w_set_action_map :: proc "stdcall" (this: ^IDirectInputDevice8W, a: LPVOID, u: LPCWSTR, fl: DWORD) -> HRESULT { return E_NOTIMPL }
-@(private) dev8w_get_image_info :: proc "stdcall" (this: ^IDirectInputDevice8W, i: LPVOID) -> HRESULT { return E_NOTIMPL }
+@(private) dev8w_send_device_data :: proc "stdcall" (this: ^IDirectInputDevice8W, cb: DWORD, r: LPVOID, n: ^DWORD, fl: DWORD) -> HRESULT { context = runtime.default_context(); return dev8_send_device_data(dev8_from_w(this), cb, r, n, fl) }
+@(private) dev8w_enum_effects_in_file :: proc "stdcall" (this: ^IDirectInputDevice8W, f: LPCWSTR, p: LPVOID, ref: LPVOID, fl: DWORD) -> HRESULT { context = runtime.default_context(); runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(); return ff_enum_effects_in_file(wstr_to_utf8_temp(f), cast(DIENUMEFFECTSINFILECALLBACK)p, ref, fl) }
+@(private) dev8w_write_effect_to_file :: proc "stdcall" (this: ^IDirectInputDevice8W, f: LPCWSTR, n: DWORD, r: LPVOID, fl: DWORD) -> HRESULT { context = runtime.default_context(); runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD(); if r == nil && n > 0 { return E_POINTER }; entries := ([^]DIFILEEFFECT)(r)[:n] if r != nil else nil; return ff_write_effects_to_file(wstr_to_utf8_temp(f), entries, fl) }
+@(private) dev8w_build_action_map :: proc "stdcall" (this: ^IDirectInputDevice8W, a: LPVOID, u: LPCWSTR, fl: DWORD) -> HRESULT { context = runtime.default_context(); s := dev8_from_w(this); sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock); return am_build_action_map_w(s.kind, s.guid, &s.props, &s.data_format, cast(^DIACTIONFORMATW)a, u, fl) }
+@(private) dev8w_set_action_map :: proc "stdcall" (this: ^IDirectInputDevice8W, a: LPVOID, u: LPCWSTR, fl: DWORD) -> HRESULT { context = runtime.default_context(); s := dev8_from_w(this); sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock); return am_set_action_map_w(s.kind, &s.props, &s.data_format, cast(^DIACTIONFORMATW)a, u, fl) }
+@(private) dev8w_get_image_info :: proc "stdcall" (this: ^IDirectInputDevice8W, i: LPVOID) -> HRESULT { context = runtime.default_context(); s := dev8_from_w(this); return am_get_image_info_w(s.kind, cast(^DIDEVICEIMAGEINFOHEADERW)i) }
 
 // ============================================================================
-// IDirectInputEffect implementation (slots 0..12)
+// IDirectInputEffect implementation (slots 0..12, delegating to ff_engine.odin)
 // ============================================================================
 
 @(private)
-update_ds4_rumble_output :: proc "contextless" (dev: ^DirectInputDevice8_Impl, active: bool, eff_gain: DWORD, eff_mag: DWORD) {
-    if dev == nil || dev.kind != .Gamepad {
-        return
-    }
-    mag := u8(0)
-    if active && dev.ff_actuators {
-        // Combine device ff_gain (0..10000), effect gain (0..10000), and magnitude (0..10000).
-        combined := (u64(min(dev.ff_gain, 10000)) * u64(min(eff_gain, 10000))) / 10000
-        combined  = (combined * u64(min(eff_mag, 10000))) / 10000
-        mag = u8((combined * 255) / 10000)
-    }
-    switch dev.ds_model {
-    case .DualShock4:
-        switch dev.ds_state.transport {
-        case .USB:
-            dev.last_ds4_usb_out = b.build_ds4_usb_output_report(mag, mag, 0, 0, 0, 0, 0, b.DS4_OUTPUT_FLAG_RUMBLE)
-            dev.ds4_out_len = len(dev.last_ds4_usb_out)
-        case .Bluetooth:
-            dev.last_ds4_bt_out = b.build_ds4_bt_output_report(mag, mag, 0, 0, 0, 0, 0, b.DS4_OUTPUT_FLAG_RUMBLE)
-            dev.ds4_out_len = len(dev.last_ds4_bt_out)
-        }
-    case .DualSense:
-        dev.last_ds5_out = b.build_dualsense_usb_output_report(mag, mag, 0, 0, 0)
-        dev.ds4_out_len = len(dev.last_ds5_out)
-    case .Unknown:
-    }
-}
-
-@(private)
-push_ds4_rumble_to_hid :: proc(dev: ^DirectInputDevice8_Impl) {
-    if dev == nil || dev.plat_handle == nil || dev.ds4_out_len == 0 {
-        return
-    }
-    if dev.ds4_out_len == len(dev.last_ds4_usb_out) {
-        _ = b.platform_write_hid_output(dev.plat_handle, dev.last_ds4_usb_out[:])
-    } else if dev.ds4_out_len == len(dev.last_ds4_bt_out) {
-        _ = b.platform_write_hid_output(dev.plat_handle, dev.last_ds4_bt_out[:])
-    } else if dev.ds4_out_len == len(dev.last_ds5_out) {
-        _ = b.platform_write_hid_output(dev.plat_handle, dev.last_ds5_out[:])
-    }
+eff_push_mix_locked :: proc(dev: ^DirectInputDevice8_Impl, now_ms: u32) {
+    sx := (f64(dev.ds_state.left_x) - 127.5) / 127.5
+    sy := (f64(dev.ds_state.left_y) - 127.5) / 127.5
+    weak, strong, _ := ff_evaluate_motors(&dev.ff, now_ms, sx, sy, 0, 0, dev.props.ff_gain)
+    ff_build_and_push_output(&dev.ff, dev.ds_model, dev.ds_state.transport, dev.plat_handle, weak, strong)
 }
 
 @(private) eff_query_interface :: proc "stdcall" (this: ^IDirectInputEffect, riid: REFIID, ppv: ^LPVOID) -> HRESULT {
@@ -1858,6 +2332,12 @@ push_ds4_rumble_to_hid :: proc(dev: ^DirectInputDevice8_Impl) {
     rem := sync.atomic_sub(&s.ref_count, 1) - 1
     if rem <= 0 {
         dev := s.device
+        if dev != nil {
+            sync.mutex_lock(&dev.lock)
+            ff_unregister_effect(&dev.ff, &s.iface)
+            sync.mutex_unlock(&dev.lock)
+        }
+        ff_destroy_playback_state(&s.state)
         free(s)
         sync.atomic_sub(&g_live_objects, 1)
         if dev != nil {
@@ -1867,50 +2347,99 @@ push_ds4_rumble_to_hid :: proc(dev: ^DirectInputDevice8_Impl) {
     }
     return DWORD(rem)
 }
-@(private) eff_initialize :: proc "stdcall" (this: ^IDirectInputEffect, h: HINSTANCE, v: DWORD, g: REFGUID) -> HRESULT { return DI_OK }
-@(private) eff_get_guid :: proc "stdcall" (this: ^IDirectInputEffect, pguid: ^GUID) -> HRESULT { if pguid == nil { return E_POINTER }; pguid^ = (cast(^DirectInputEffect_Impl)this).guid; return DI_OK }
-@(private) eff_get_params :: proc "stdcall" (this: ^IDirectInputEffect, p: LPVOID, f: DWORD) -> HRESULT {
-    if p == nil { return E_POINTER }
-    pe := cast(^DIEFFECT)p
-    if pe.dwSize < size_of(DIEFFECT) { return DIERR_INVALIDPARAM }
+@(private) eff_initialize :: proc "stdcall" (this: ^IDirectInputEffect, h: HINSTANCE, v: DWORD, g: REFGUID) -> HRESULT {
+    context = runtime.default_context()
+    if g == nil { return E_POINTER }
+    if _, ok := ff_lookup_effect_meta(g^); !ok { return DIERR_DEVICENOTREG }
     self := cast(^DirectInputEffect_Impl)this
-    pe.dwGain = self.gain
-    if pe.lpvTypeSpecificParams != nil && self.guid == GUID_ConstantForce && pe.cbTypeSpecificParams >= size_of(DICONSTANTFORCE) {
-        (cast(^DICONSTANTFORCE)pe.lpvTypeSpecificParams).lMagnitude = LONG(self.magnitude)
-    }
+    sync.mutex_lock(&self.device.lock)
+    defer sync.mutex_unlock(&self.device.lock)
+    ff_init_default_params(&self.state, g^)
     return DI_OK
 }
-@(private) eff_set_params :: proc "stdcall" (this: ^IDirectInputEffect, p: LPVOID, f: DWORD) -> HRESULT {
-    if p == nil { return E_POINTER }
+@(private) eff_get_guid :: proc "stdcall" (this: ^IDirectInputEffect, pguid: ^GUID) -> HRESULT {
+    if pguid == nil { return E_POINTER }
+    pguid^ = (cast(^DirectInputEffect_Impl)this).state.params.guid
+    return DI_OK
+}
+@(private) eff_get_params :: proc "stdcall" (this: ^IDirectInputEffect, p: LPVOID, f: DWORD) -> HRESULT {
+    context = runtime.default_context()
     self := cast(^DirectInputEffect_Impl)this
-    apply_effect_params(self, p, f)
-    if self.playing {
-        context = runtime.default_context()
-        update_ds4_rumble_output(self.device, true, self.gain, self.magnitude)
-        push_ds4_rumble_to_hid(self.device)
+    sync.mutex_lock(&self.device.lock)
+    defer sync.mutex_unlock(&self.device.lock)
+    return ff_get_params(&self.state, p, f)
+}
+@(private) eff_set_params :: proc "stdcall" (this: ^IDirectInputEffect, p: LPVOID, f: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    self := cast(^DirectInputEffect_Impl)this
+    dev := self.device
+    sync.mutex_lock(&dev.lock)
+    defer sync.mutex_unlock(&dev.lock)
+    hr := ff_apply_params(&self.state, p, f)
+    if DI_FAILED(hr) { return hr }
+    now_ms := b.platform_tick_ms()
+    if (f & DIEP_START) != 0 {
+        hr = ff_start_effect(&dev.ff, &self.state, self.state.iterations if self.state.iterations > 0 else 1, 0, now_ms)
+        if DI_FAILED(hr) { return hr }
+        eff_push_mix_locked(dev, now_ms)
+    } else if self.state.playing {
+        if (f & DIEP_NORESTART) == 0 {
+            self.state.start_ms = now_ms
+        }
+        eff_push_mix_locked(dev, now_ms)
     }
     return DI_OK
 }
 @(private) eff_start :: proc "stdcall" (this: ^IDirectInputEffect, it: DWORD, f: DWORD) -> HRESULT {
     context = runtime.default_context()
     self := cast(^DirectInputEffect_Impl)this
-    self.playing = true
-    update_ds4_rumble_output(self.device, true, self.gain, self.magnitude)
-    push_ds4_rumble_to_hid(self.device)
+    dev := self.device
+    sync.mutex_lock(&dev.lock)
+    defer sync.mutex_unlock(&dev.lock)
+    now_ms := b.platform_tick_ms()
+    hr := ff_start_effect(&dev.ff, &self.state, it, f, now_ms)
+    if DI_FAILED(hr) { return hr }
+    eff_push_mix_locked(dev, now_ms)
     return DI_OK
 }
 @(private) eff_stop :: proc "stdcall" (this: ^IDirectInputEffect) -> HRESULT {
     context = runtime.default_context()
     self := cast(^DirectInputEffect_Impl)this
-    self.playing = false
-    update_ds4_rumble_output(self.device, false, 0, 0)
-    push_ds4_rumble_to_hid(self.device)
+    dev := self.device
+    sync.mutex_lock(&dev.lock)
+    defer sync.mutex_unlock(&dev.lock)
+    ff_stop_effect(&self.state)
+    eff_push_mix_locked(dev, b.platform_tick_ms())
     return DI_OK
 }
-@(private) eff_get_status :: proc "stdcall" (this: ^IDirectInputEffect, out: ^DWORD) -> HRESULT { if out == nil { return E_POINTER }; out^ = 1 if (cast(^DirectInputEffect_Impl)this).playing else 0; return DI_OK }
-@(private) eff_download :: proc "stdcall" (this: ^IDirectInputEffect) -> HRESULT { return DI_OK }
-@(private) eff_unload :: proc "stdcall" (this: ^IDirectInputEffect) -> HRESULT { return DI_OK }
-@(private) eff_escape :: proc "stdcall" (this: ^IDirectInputEffect, p: LPVOID) -> HRESULT { return E_NOTIMPL }
+@(private) eff_get_status :: proc "stdcall" (this: ^IDirectInputEffect, out: ^DWORD) -> HRESULT {
+    if out == nil { return E_POINTER }
+    self := cast(^DirectInputEffect_Impl)this
+    flags := DWORD(0)
+    if self.state.playing {
+        flags |= DIEGES_PLAYING
+    }
+    out^ = flags
+    return DI_OK
+}
+@(private) eff_download :: proc "stdcall" (this: ^IDirectInputEffect) -> HRESULT {
+    (cast(^DirectInputEffect_Impl)this).state.downloaded = true
+    return DI_OK
+}
+@(private) eff_unload :: proc "stdcall" (this: ^IDirectInputEffect) -> HRESULT {
+    self := cast(^DirectInputEffect_Impl)this
+    self.state.downloaded = false
+    self.state.playing = false
+    return DI_OK
+}
+@(private) eff_escape :: proc "stdcall" (this: ^IDirectInputEffect, p: LPVOID) -> HRESULT {
+    context = runtime.default_context()
+    self := cast(^DirectInputEffect_Impl)this
+    dev := self.device
+    sync.mutex_lock(&dev.lock)
+    defer sync.mutex_unlock(&dev.lock)
+    return ff_escape(&dev.ff, dev.ds_model, dev.ds_state.transport, dev.plat_handle, p)
+}
 
 // ============================================================================
 // Synthetic injection & output inspection helpers for testing / HID writers
@@ -1918,18 +2447,15 @@ push_ds4_rumble_to_hid :: proc(dev: ^DirectInputDevice8_Impl) {
 
 inject_keyboard_event :: proc(dev: ^IDirectInputDevice8A, dik: BYTE, pressed: bool, timestamp: DWORD) {
     self := dev8_from_a(dev)
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
     val := BYTE(0x80) if pressed else BYTE(0x00)
     changed := self.kbd_state.keys[dik] != val
     self.kbd_state.keys[dik] = val
-    if self.buffer_size > 0 && u32(len(self.events)) < self.buffer_size {
-        self.sequence += 1
-        append(&self.events, DIDEVICEOBJECTDATA{
-            dwOfs       = DWORD(dik),
-            dwData      = DWORD(val),
-            dwTimeStamp = timestamp,
-            dwSequence  = self.sequence,
-        })
-        changed = true
+    if self.props.buffer_size > 0 {
+        if push_buffered_event_locked(self, DWORD(dik), DWORD(val), timestamp) {
+            changed = true
+        }
     }
     if changed && self.event_handle != nil {
         b.signal_event(self.event_handle)
@@ -1938,6 +2464,8 @@ inject_keyboard_event :: proc(dev: ^IDirectInputDevice8A, dik: BYTE, pressed: bo
 
 inject_dualshock_report :: proc(dev: ^IDirectInputDevice8A, report: []u8) -> bool {
     self := dev8_from_a(dev)
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
     if self.kind != .Gamepad {
         return false
     }
@@ -1947,38 +2475,42 @@ inject_dualshock_report :: proc(dev: ^IDirectInputDevice8A, report: []u8) -> boo
     case .DualShock4:
         ok = b.parse_ds4_report(report, &self.ds_state)
     case .DualSense:
-        ok = b.parse_dualsense_usb_report(report, &self.ds_state)
-    case .Unknown:
+        ok = b.parse_dualsense_report(report, &self.ds_state)
+    case .GenericHID, .XInputPassthrough, .Unknown:
         return false
     }
-    if ok && self.ds_state != prev && self.event_handle != nil {
-        b.signal_event(self.event_handle)
+    if ok && self.ds_state != prev {
+        _ = emit_gamepad_buffer_diffs_locked(self, &prev, &self.ds_state, b.platform_tick_ms())
+        self.prev_poll_ds = self.ds_state
+        self.has_prev_poll_ds = true
+        if self.event_handle != nil {
+            b.signal_event(self.event_handle)
+        }
     }
     return ok
 }
 
 get_last_ds4_output_report :: proc(dev: ^IDirectInputDevice8A) -> []u8 {
     self := dev8_from_a(dev)
-    if self.ds4_out_len == len(self.last_ds4_usb_out) {
-        return self.last_ds4_usb_out[:]
-    }
-    if self.ds4_out_len == len(self.last_ds4_bt_out) {
-        return self.last_ds4_bt_out[:]
-    }
-    if self.ds4_out_len == len(self.last_ds5_out) {
-        return self.last_ds5_out[:]
-    }
-    return nil
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+    return ff_get_last_output_report(&self.ff)
 }
 
 inject_mouse_delta :: proc(dev: ^IDirectInputDevice8A, dx, dy, dz: LONG) {
     self := dev8_from_a(dev)
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
     if self.kind != .Mouse {
         return
     }
     self.mouse_state.dx += dx
     self.mouse_state.dy += dy
     self.mouse_state.dz += dz
+    ts := b.platform_tick_ms()
+    if dx != 0 { _ = push_buffered_event_locked(self, 0, DWORD(dx), ts) }
+    if dy != 0 { _ = push_buffered_event_locked(self, 4, DWORD(dy), ts) }
+    if dz != 0 { _ = push_buffered_event_locked(self, 8, DWORD(dz), ts) }
     if (dx != 0 || dy != 0 || dz != 0) && self.event_handle != nil {
         b.signal_event(self.event_handle)
     }

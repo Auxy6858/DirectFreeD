@@ -42,8 +42,11 @@ lld-link /dll /def:"$ROOT/dinput8.def" /entry:DllMain /out:"$ROOT/build/win64/di
     "$ROOT/build/win64"/*.obj \
     "$(find_mingw_lib "$X64_CC" libkernel32.a)" \
     "$(find_mingw_lib "$X64_CC" libuser32.a)" \
+    "$(find_mingw_lib "$X64_CC" libadvapi32.a)" \
+    "$(find_mingw_lib "$X64_CC" libshell32.a)" \
     "$(find_mingw_lib "$X64_CC" libhid.a)" \
     "$(find_mingw_lib "$X64_CC" libbcrypt.a)" \
+    "$(find_mingw_lib "$X64_CC" libntdll.a)" \
     "$(find_mingw_lib "$X64_CC" libmsvcrt.a)" \
     "$(find_mingw_lib "$X64_CC" libmingw32.a)" \
     "$(find_mingw_lib "$X64_CC" libmingwex.a)" \
@@ -69,8 +72,11 @@ lld-link /dll /safeseh:no /def:"$ROOT/dinput8.def" /entry:DllMain /out:"$ROOT/bu
     "$ROOT/build/win32"/*.obj \
     "$(find_mingw_lib "$X86_CC" libkernel32.a)" \
     "$(find_mingw_lib "$X86_CC" libuser32.a)" \
+    "$(find_mingw_lib "$X86_CC" libadvapi32.a)" \
+    "$(find_mingw_lib "$X86_CC" libshell32.a)" \
     "$(find_mingw_lib "$X86_CC" libhid.a)" \
     "$(find_mingw_lib "$X86_CC" libbcrypt.a)" \
+    "$(find_mingw_lib "$X86_CC" libntdll.a)" \
     "$(find_mingw_lib "$X86_CC" libmsvcrt.a)" \
     "$(find_mingw_lib "$X86_CC" libmingw32.a)" \
     "$(find_mingw_lib "$X86_CC" libmingwex.a)" \

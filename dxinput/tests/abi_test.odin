@@ -672,7 +672,7 @@ test_extended_props_objects_and_dieffect :: proc(t: ^testing.T) {
 
     eff_cnt := 0
     testing.expect_value(t, pada.lpVtbl.EnumEffects(pada, enum_eff_cb_a, &eff_cnt, 0), di.DI_OK)
-    testing.expect_value(t, eff_cnt, 2)
+    testing.expect_value(t, eff_cnt, 12)
 
     oi_a := di.DIDEVICEOBJECTINSTANCEA{dwSize = size_of(di.DIDEVICEOBJECTINSTANCEA)}
     testing.expect_value(t, pada.lpVtbl.GetObjectInfo(pada, &oi_a, 32, di.DIPH_BYOFFSET), di.DI_OK)
@@ -893,8 +893,13 @@ test_xinput_ds4_usb_and_bluetooth :: proc(t: ^testing.T) {
     testing.expect_value(t, bt_out[7], u8(0xAA))
     testing.expect_value(t, get_u32_le(bt_out, 74), b.ds4_crc32(b.DS4_CRC_SEED_BT_OUTPUT, bt_out[:74]))
 
-    // Keystroke & audio GUID helpers
+    // Keystroke queue returns KEYDOWN events for injected inputs, then ERROR_EMPTY once drained.
     ks: di.XINPUT_KEYSTROKE
+    ks_count := 0
+    for di.XInputGetKeystroke(0, 0, &ks) == di.ERROR_SUCCESS {
+        ks_count += 1
+    }
+    testing.expect(t, ks_count > 0)
     testing.expect_value(t, di.XInputGetKeystroke(0, 0, &ks), di.ERROR_EMPTY)
     g1, g2: di.GUID
     testing.expect_value(t, di.XInputGetDSoundAudioDeviceGuids(0, &g1, &g2), di.ERROR_SUCCESS)

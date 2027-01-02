@@ -49,3 +49,25 @@ __aullrem:
     call ___umoddi3
     add $16, %esp
     ret $16
+
+/* MSVC x86 __alldiv (stdcall, callee cleans 16 bytes) -> libgcc ___divdi3. */
+.globl __alldiv
+__alldiv:
+    push 16(%esp)
+    push 16(%esp)
+    push 16(%esp)
+    push 16(%esp)
+    call ___divdi3
+    add $16, %esp
+    ret $16
+
+/* MSVC x86 __allrem (stdcall, callee cleans 16 bytes) -> libgcc ___moddi3. */
+.globl __allrem
+__allrem:
+    push 16(%esp)
+    push 16(%esp)
+    push 16(%esp)
+    push 16(%esp)
+    call ___moddi3
+    add $16, %esp
+    ret $16
