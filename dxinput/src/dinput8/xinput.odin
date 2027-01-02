@@ -672,11 +672,46 @@ xinput_clear_slot_locked :: proc(slot: ^XInput_Slot) {
 }
 
 @(private)
+g_xinput_test_sys_slot_mask: u8 = 0
+
+// Test hook: simulate real System32 XInput controllers occupying specific slots (bitmask 0..3).
+xinput_set_test_sys_slot_mask :: proc(mask: u8) {
+    sync.mutex_lock(&g_xinput_mutex)
+    defer sync.mutex_unlock(&g_xinput_mutex)
+    g_xinput_test_sys_slot_mask = mask
+}
+
+@(private)
+xinput_sys_slot_occupied :: proc(slot_idx: DWORD) -> bool {
+    if slot_idx >= XUSER_MAX_COUNT {
+        return false
+    }
+    if g_xinput_test_sys_slot_mask != 0 {
+        return (g_xinput_test_sys_slot_mask & (u8(1) << u8(slot_idx))) != 0
+    }
+    if b.has_test_gamepad_enumerator() {
+        return false
+    }
+    tmp: XINPUT_STATE
+    return xinput_sys_get_state(slot_idx, &tmp) == ERROR_SUCCESS
+}
+
+@(private)
 xinput_refresh_devices_locked :: proc() {
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     pads := b.enumerate_gamepads(context.temp_allocator)
 
-    // 1. Remove any non-synthetic slots whose HID path disappeared or disconnected.
+    // 0. Detect which user slots (0..3) are occupied by real System32 XInput
+    //    controllers (e.g. native Xbox 360 / Xbox One / Series pads).
+    //    Those slots are reserved for System32 passthrough so DS4/DualSense
+    //    controllers never shadow a real Xbox controller.
+    sys_occupied: [XUSER_MAX_COUNT]bool
+    for i in 0 ..< XUSER_MAX_COUNT {
+        sys_occupied[i] = xinput_sys_slot_occupied(DWORD(i))
+    }
+
+    // 1. Remove any non-synthetic slots whose HID path disappeared, disconnected,
+    //    or was claimed by a newly connected real System32 XInput controller.
     for i in 0 ..< XUSER_MAX_COUNT {
         slot := &g_xinput_slots[i]
         if !slot.connected || slot.synthetic {
@@ -690,13 +725,14 @@ xinput_refresh_devices_locked :: proc() {
             }
         }
         handle_ok := slot.plat_handle == nil || b.platform_is_device_connected(slot.plat_handle)
-        if !still_present || !handle_ok {
+        if !still_present || !handle_ok || sys_occupied[i] {
             xinput_clear_slot_locked(slot)
         }
     }
 
-    // 2. Assign newly discovered pads using stable enumeration-index mapping first,
-    //    falling back to the first empty slot if the preferred slot is already taken.
+    // 2. Assign newly discovered pads only to slots NOT occupied by real
+    //    System32 XInput controllers. Prefer stable enumeration-index mapping
+    //    when free, otherwise pick the first free non-Xbox slot.
     for &p, pad_idx in pads {
         already_mapped := false
         for i in 0 ..< XUSER_MAX_COUNT {
@@ -710,11 +746,11 @@ xinput_refresh_devices_locked :: proc() {
         }
 
         target := -1
-        if pad_idx < XUSER_MAX_COUNT && !g_xinput_slots[pad_idx].connected {
+        if pad_idx < XUSER_MAX_COUNT && !g_xinput_slots[pad_idx].connected && !sys_occupied[pad_idx] {
             target = pad_idx
         } else {
             for i in 0 ..< XUSER_MAX_COUNT {
-                if !g_xinput_slots[i].connected {
+                if !g_xinput_slots[i].connected && !sys_occupied[i] {
                     target = i
                     break
                 }
@@ -785,6 +821,7 @@ xinput_poll_slot_locked :: proc(slot: ^XInput_Slot, user_index: DWORD) {
 }
 
 xinput_shutdown :: proc() {
+    context = runtime.default_context()
     sync.mutex_lock(&g_xinput_mutex)
     defer sync.mutex_unlock(&g_xinput_mutex)
     for i in 0 ..< XUSER_MAX_COUNT {
@@ -793,11 +830,12 @@ xinput_shutdown :: proc() {
     g_guide_any_canceled = false
     g_guide_shutdown_gen += 1
     sync.cond_broadcast(&g_guide_cond)
-    g_xinput_probed_once   = false
-    g_xinput_probe_counter = 0
-    g_xinput_enabled       = true
-    g_logged_get_state     = false
-    g_logged_get_caps      = false
+    g_xinput_probed_once        = false
+    g_xinput_probe_counter      = 0
+    g_xinput_enabled            = true
+    g_xinput_test_sys_slot_mask = 0
+    g_logged_get_state          = false
+    g_logged_get_caps           = false
 }
 
 // ============================================================================
@@ -1370,7 +1408,30 @@ XInputWaitForGuideButton :: proc "stdcall" (dwUserIndex: DWORD, dwFlag: DWORD, p
         return ERROR_DEVICE_NOT_CONNECTED
     }
     if dwFlag == 1 {
-        return xinput_try_wait_guide_button(dwUserIndex)
+        res := xinput_try_wait_guide_button(dwUserIndex)
+        if res == ERROR_SUCCESS {
+            return ERROR_SUCCESS
+        }
+        if !b.has_test_gamepad_enumerator() {
+            sys_res := xinput_sys_wait_for_guide_button(dwUserIndex, dwFlag, pUnKnown)
+            if sys_res == ERROR_SUCCESS {
+                return ERROR_SUCCESS
+            }
+        }
+        return res
+    }
+
+    if dwUserIndex < XUSER_MAX_COUNT && !b.has_test_gamepad_enumerator() {
+        local_connected := false
+        {
+            sync.mutex_lock(&g_xinput_mutex)
+            xinput_maybe_probe_locked(dwUserIndex)
+            local_connected = g_xinput_slots[dwUserIndex].connected
+            sync.mutex_unlock(&g_xinput_mutex)
+        }
+        if !local_connected {
+            return xinput_sys_wait_for_guide_button(dwUserIndex, dwFlag, pUnKnown)
+        }
     }
 
     sync.mutex_lock(&g_xinput_mutex)
@@ -1424,18 +1485,23 @@ XInputCancelGuideButtonWait :: proc "stdcall" (dwUserIndex: DWORD) -> DWORD {
     if dwUserIndex >= XUSER_MAX_COUNT && dwUserIndex != XUSER_INDEX_ANY {
         return ERROR_DEVICE_NOT_CONNECTED
     }
-    sync.mutex_lock(&g_xinput_mutex)
-    defer sync.mutex_unlock(&g_xinput_mutex)
+    {
+        sync.mutex_lock(&g_xinput_mutex)
+        defer sync.mutex_unlock(&g_xinput_mutex)
 
-    if dwUserIndex == XUSER_INDEX_ANY {
-        g_guide_any_canceled = true
-        for i in 0 ..< XUSER_MAX_COUNT {
-            g_xinput_slots[i].guide_wait_canceled = true
+        if dwUserIndex == XUSER_INDEX_ANY {
+            g_guide_any_canceled = true
+            for i in 0 ..< XUSER_MAX_COUNT {
+                g_xinput_slots[i].guide_wait_canceled = true
+            }
+        } else {
+            g_xinput_slots[dwUserIndex].guide_wait_canceled = true
         }
-    } else {
-        g_xinput_slots[dwUserIndex].guide_wait_canceled = true
+        sync.cond_broadcast(&g_guide_cond)
     }
-    sync.cond_broadcast(&g_guide_cond)
+    if !b.has_test_gamepad_enumerator() {
+        _ = xinput_sys_cancel_guide_button_wait(dwUserIndex)
+    }
     return ERROR_SUCCESS
 }
 

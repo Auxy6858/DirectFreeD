@@ -25,12 +25,17 @@ DIGDD_FLUSH_ALL :: DWORD(0xFFFFFFFF)
 
 @(private)
 DirectInput8_Impl :: struct {
-    iface_a:     IDirectInput8A,
-    iface_w:     IDirectInput8W,
-    iface_jc:    IDirectInputJoyConfig8,
-    ref_count:   i32,
-    initialized: bool,
-    version:     DWORD,
+    iface_a:        IDirectInput8A,
+    iface_w:        IDirectInput8W,
+    iface_jc:       IDirectInputJoyConfig8,
+    lock:           sync.Mutex,
+    ref_count:      i32,
+    initialized:    bool,
+    version:        DWORD,
+    hinst:          HINSTANCE,
+    sys_di8_a:      ^IDirectInput8A,
+    sys_di8_w:      ^IDirectInput8W,
+    sys_init_tried: bool,
 }
 
 @(private)
@@ -514,7 +519,7 @@ g_jc8_vtbl := IDirectInputJoyConfig8_VTable{
 // Object constructors & GUID resolution
 // ============================================================================
 
-new_direct_input_8 :: proc(version: DWORD) -> ^DirectInput8_Impl {
+new_direct_input_8 :: proc(version: DWORD, hinst: HINSTANCE = nil) -> ^DirectInput8_Impl {
     impl := new(DirectInput8_Impl)
     impl.iface_a.lpVtbl = &g_di8a_vtbl
     impl.iface_w.lpVtbl = &g_di8w_vtbl
@@ -522,8 +527,49 @@ new_direct_input_8 :: proc(version: DWORD) -> ^DirectInput8_Impl {
     impl.ref_count = 1
     impl.initialized = true
     impl.version = version
+    impl.hinst = hinst
     sync.atomic_add(&g_live_objects, 1)
     return impl
+}
+
+// Returns true if a DirectInput guidProduct encodes Sony VID (0x054C) + a
+// DualShock 4 or DualSense PID that dxinput handles natively.
+is_sony_ds_product_guid :: proc "contextless" (guid_product: GUID) -> bool {
+    vid := u16(guid_product.Data1 & 0xFFFF)
+    pid := u16((guid_product.Data1 >> 16) & 0xFFFF)
+    _, ok := b.is_dualshock_device(vid, pid)
+    return ok
+}
+
+// Returns true if an instance GUID targets one of dxinput's native DualShock 4
+// or DualSense slots (as opposed to a system keyboard, mouse, wheel, stick, or Xbox pad).
+is_native_sony_instance_guid :: proc "contextless" (g: GUID) -> bool {
+    model, _, ok := parse_gamepad_instance_guid(g)
+    return ok && (model == .DualShock4 || model == .DualSense)
+}
+
+@(private)
+di8_ensure_sys :: proc(self: ^DirectInput8_Impl) -> (^IDirectInput8A, ^IDirectInput8W) {
+    if b.has_test_gamepad_enumerator() || !sys_di8_available() {
+        return nil, nil
+    }
+    sync.mutex_lock(&self.lock)
+    defer sync.mutex_unlock(&self.lock)
+
+    if !self.sys_init_tried {
+        self.sys_init_tried = true
+        pa: LPVOID = nil
+        iid_a := IID_IDirectInput8A
+        if !DI_FAILED(sys_di8_create_instance(self.hinst, self.version, &iid_a, &pa)) && pa != nil {
+            self.sys_di8_a = cast(^IDirectInput8A)pa
+            pw: LPVOID = nil
+            iid_w := IID_IDirectInput8W
+            if !DI_FAILED(self.sys_di8_a.lpVtbl.QueryInterface(self.sys_di8_a, &iid_w, &pw)) && pw != nil {
+                self.sys_di8_w = cast(^IDirectInput8W)pw
+            }
+        }
+    }
+    return self.sys_di8_a, self.sys_di8_w
 }
 
 new_class_factory :: proc() -> ^IClassFactory {
@@ -747,6 +793,11 @@ di8_qi :: proc "stdcall" (self: ^DirectInput8_Impl, riid: REFIID, ppvOut: ^LPVOI
         return S_OK
     }
     if riid^ == IID_IDirectInputJoyConfig8 {
+        if sys_a, _ := di8_ensure_sys(self); sys_a != nil {
+            if !DI_FAILED(sys_a.lpVtbl.QueryInterface(sys_a, riid, ppvOut)) && ppvOut^ != nil {
+                return S_OK
+            }
+        }
         ppvOut^ = &self.iface_jc
         sync.atomic_add(&self.ref_count, 1)
         b.platform_debug_log("IDirectInput8::QueryInterface -> S_OK (JoyConfig8)")
@@ -762,6 +813,14 @@ di8_release :: proc(self: ^DirectInput8_Impl) -> DWORD {
     rem := sync.atomic_sub(&self.ref_count, 1) - 1
     dbg_log_hex("IDirectInput8::Release rem=", u32(rem))
     if rem <= 0 {
+        if self.sys_di8_w != nil {
+            _ = self.sys_di8_w.lpVtbl.Release(self.sys_di8_w)
+            self.sys_di8_w = nil
+        }
+        if self.sys_di8_a != nil {
+            _ = self.sys_di8_a.lpVtbl.Release(self.sys_di8_a)
+            self.sys_di8_a = nil
+        }
         free(self)
         sync.atomic_sub(&g_live_objects, 1)
         return 0
@@ -788,7 +847,15 @@ di8a_create_device :: proc "stdcall" (this: ^IDirectInput8A, rguid: REFGUID, out
         return CLASS_E_NOAGGREGATION
     }
     out^ = nil
-    dev, hr := create_device_impl(di8_from_a(this), rguid^)
+    self := di8_from_a(this)
+    if !is_native_sony_instance_guid(rguid^) {
+        if sys_a, _ := di8_ensure_sys(self); sys_a != nil {
+            hr := sys_a.lpVtbl.CreateDevice(sys_a, rguid, out, outer)
+            dbg_log_hex2("IDirectInput8A::CreateDevice (System32) rguid=", rguid.Data1, " hr=", u32(hr))
+            return hr
+        }
+    }
+    dev, hr := create_device_impl(self, rguid^)
     dbg_log_hex2("IDirectInput8A::CreateDevice rguid=", rguid.Data1, " hr=", u32(hr))
     if DI_FAILED(hr) { return hr }
     out^ = &dev.iface_a
@@ -807,7 +874,15 @@ di8w_create_device :: proc "stdcall" (this: ^IDirectInput8W, rguid: REFGUID, out
         return CLASS_E_NOAGGREGATION
     }
     out^ = nil
-    dev, hr := create_device_impl(di8_from_w(this), rguid^)
+    self := di8_from_w(this)
+    if !is_native_sony_instance_guid(rguid^) {
+        if _, sys_w := di8_ensure_sys(self); sys_w != nil {
+            hr := sys_w.lpVtbl.CreateDevice(sys_w, rguid, out, outer)
+            dbg_log_hex2("IDirectInput8W::CreateDevice (System32) rguid=", rguid.Data1, " hr=", u32(hr))
+            return hr
+        }
+    }
+    dev, hr := create_device_impl(self, rguid^)
     dbg_log_hex2("IDirectInput8W::CreateDevice rguid=", rguid.Data1, " hr=", u32(hr))
     if DI_FAILED(hr) { return hr }
     out^ = &dev.iface_w
@@ -837,6 +912,86 @@ Enum_Entry :: struct {
     model:  b.Controller_Model,
     name:   string,
     has_ff: bool,
+}
+
+@(private)
+collect_sony_enum_entries :: proc(dwDevType, dwFlags: DWORD, allocator := context.temp_allocator) -> []Enum_Entry {
+    out := make([dynamic]Enum_Entry, 0, 4, allocator)
+    if !enum_dev_matches(dwDevType, DI8DEVCLASS_GAMECTRL, DI8DEVTYPE_GAMEPAD, DI8DEVTYPEGAMEPAD_STANDARD, .Gamepad) {
+        return out[:]
+    }
+    pads := b.enumerate_gamepads(allocator)
+    ds4_idx := u16(0)
+    ds5_idx := u16(0)
+    for p in pads {
+        if p.model != .DualShock4 && p.model != .DualSense {
+            continue
+        }
+        idx: u16
+        if p.model == .DualShock4 {
+            idx = ds4_idx
+            ds4_idx += 1
+        } else {
+            idx = ds5_idx
+            ds5_idx += 1
+        }
+        append(&out, Enum_Entry{
+            guid   = gamepad_instance_guid(p.model, idx),
+            kind   = .Gamepad,
+            model  = p.model,
+            name   = p.name,
+            has_ff = true,
+        })
+    }
+    return out[:]
+}
+
+@(private)
+Sys_Enum_Ctx_A :: struct {
+    cb:      DIENUMDEVICESCALLBACKA,
+    pvRef:   LPVOID,
+    stopped: bool,
+}
+
+@(private)
+sys_enum_filter_cb_a :: proc "stdcall" (lpddi: ^DIDEVICEINSTANCEA, pvRef: LPVOID) -> BOOL {
+    if lpddi == nil || pvRef == nil {
+        return DIENUM_CONTINUE
+    }
+    if is_sony_ds_product_guid(lpddi.guidProduct) {
+        return DIENUM_CONTINUE
+    }
+    ctx := cast(^Sys_Enum_Ctx_A)pvRef
+    res := ctx.cb(lpddi, ctx.pvRef)
+    if res == DIENUM_STOP {
+        ctx.stopped = true
+        return DIENUM_STOP
+    }
+    return DIENUM_CONTINUE
+}
+
+@(private)
+Sys_Enum_Ctx_W :: struct {
+    cb:      DIENUMDEVICESCALLBACKW,
+    pvRef:   LPVOID,
+    stopped: bool,
+}
+
+@(private)
+sys_enum_filter_cb_w :: proc "stdcall" (lpddi: ^DIDEVICEINSTANCEW, pvRef: LPVOID) -> BOOL {
+    if lpddi == nil || pvRef == nil {
+        return DIENUM_CONTINUE
+    }
+    if is_sony_ds_product_guid(lpddi.guidProduct) {
+        return DIENUM_CONTINUE
+    }
+    ctx := cast(^Sys_Enum_Ctx_W)pvRef
+    res := ctx.cb(lpddi, ctx.pvRef)
+    if res == DIENUM_STOP {
+        ctx.stopped = true
+        return DIENUM_STOP
+    }
+    return DIENUM_CONTINUE
 }
 
 @(private)
@@ -920,6 +1075,23 @@ di8a_enum_devices :: proc "stdcall" (this: ^IDirectInput8A, dwDevType: DWORD, cb
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     dbg_log_hex2("EnumDevicesA called devType=", dwDevType, " flags=", dwFlags)
     if cb == nil { return E_POINTER }
+
+    self := di8_from_a(this)
+    if sys_a, _ := di8_ensure_sys(self); sys_a != nil {
+        ctx := Sys_Enum_Ctx_A{cb = cb, pvRef = pvRef}
+        _ = sys_a.lpVtbl.EnumDevices(sys_a, dwDevType, sys_enum_filter_cb_a, &ctx, dwFlags)
+        if ctx.stopped {
+            return DI_OK
+        }
+        sony := collect_sony_enum_entries(dwDevType, dwFlags, context.temp_allocator)
+        for e in sony {
+            inst: DIDEVICEINSTANCEA
+            fill_device_instance_a(e.guid, e.kind, e.model, &inst, e.name)
+            if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+        }
+        return DI_OK
+    }
+
     entries := collect_enum_entries(dwDevType, dwFlags, context.temp_allocator)
     for e in entries {
         inst: DIDEVICEINSTANCEA
@@ -935,6 +1107,23 @@ di8w_enum_devices :: proc "stdcall" (this: ^IDirectInput8W, dwDevType: DWORD, cb
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     dbg_log_hex2("EnumDevicesW called devType=", dwDevType, " flags=", dwFlags)
     if cb == nil { return E_POINTER }
+
+    self := di8_from_w(this)
+    if _, sys_w := di8_ensure_sys(self); sys_w != nil {
+        ctx := Sys_Enum_Ctx_W{cb = cb, pvRef = pvRef}
+        _ = sys_w.lpVtbl.EnumDevices(sys_w, dwDevType, sys_enum_filter_cb_w, &ctx, dwFlags)
+        if ctx.stopped {
+            return DI_OK
+        }
+        sony := collect_sony_enum_entries(dwDevType, dwFlags, context.temp_allocator)
+        for e in sony {
+            inst: DIDEVICEINSTANCEW
+            fill_device_instance_w(e.guid, e.kind, e.model, &inst, e.name)
+            if cb(&inst, pvRef) == DIENUM_STOP { return DI_OK }
+        }
+        return DI_OK
+    }
+
     entries := collect_enum_entries(dwDevType, dwFlags, context.temp_allocator)
     for e in entries {
         inst: DIDEVICEINSTANCEW
@@ -945,7 +1134,7 @@ di8w_enum_devices :: proc "stdcall" (this: ^IDirectInput8W, dwDevType: DWORD, cb
 }
 
 @(private)
-di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
+di8_get_device_status :: proc "stdcall" (self: ^DirectInput8_Impl, rguid: REFGUID) -> HRESULT {
     context = runtime.default_context()
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     if rguid == nil {
@@ -954,6 +1143,11 @@ di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
     }
     dbg_log_hex("IDirectInput8::GetDeviceStatus rguid=", rguid.Data1)
     g := rguid^
+    if !is_native_sony_instance_guid(g) {
+        if sys_a, _ := di8_ensure_sys(self); sys_a != nil {
+            return sys_a.lpVtbl.GetDeviceStatus(sys_a, rguid)
+        }
+    }
     if g == GUID_SysKeyboard || g == GUID_SysMouse {
         return DI_OK
     }
@@ -970,18 +1164,36 @@ di8_get_device_status :: proc "stdcall" (rguid: REFGUID) -> HRESULT {
     return DI_NOTATTACHED
 }
 
-@(private) di8a_get_device_status :: proc "stdcall" (this: ^IDirectInput8A, rguid: REFGUID) -> HRESULT { return di8_get_device_status(rguid) }
-@(private) di8w_get_device_status :: proc "stdcall" (this: ^IDirectInput8W, rguid: REFGUID) -> HRESULT { return di8_get_device_status(rguid) }
-@(private) di8a_run_control_panel :: proc "stdcall" (this: ^IDirectInput8A, hwnd: HWND, flags: DWORD) -> HRESULT { context = runtime.default_context(); _ = b.platform_open_control_panel(hwnd); return DI_OK }
-@(private) di8w_run_control_panel :: proc "stdcall" (this: ^IDirectInput8W, hwnd: HWND, flags: DWORD) -> HRESULT { context = runtime.default_context(); _ = b.platform_open_control_panel(hwnd); return DI_OK }
+@(private) di8a_get_device_status :: proc "stdcall" (this: ^IDirectInput8A, rguid: REFGUID) -> HRESULT { return di8_get_device_status(di8_from_a(this), rguid) }
+@(private) di8w_get_device_status :: proc "stdcall" (this: ^IDirectInput8W, rguid: REFGUID) -> HRESULT { return di8_get_device_status(di8_from_w(this), rguid) }
+@(private) di8a_run_control_panel :: proc "stdcall" (this: ^IDirectInput8A, hwnd: HWND, flags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    if sys_a, _ := di8_ensure_sys(di8_from_a(this)); sys_a != nil {
+        return sys_a.lpVtbl.RunControlPanel(sys_a, hwnd, flags)
+    }
+    _ = b.platform_open_control_panel(hwnd)
+    return DI_OK
+}
+@(private) di8w_run_control_panel :: proc "stdcall" (this: ^IDirectInput8W, hwnd: HWND, flags: DWORD) -> HRESULT {
+    context = runtime.default_context()
+    if _, sys_w := di8_ensure_sys(di8_from_w(this)); sys_w != nil {
+        return sys_w.lpVtbl.RunControlPanel(sys_w, hwnd, flags)
+    }
+    _ = b.platform_open_control_panel(hwnd)
+    return DI_OK
+}
 
 @(private)
-di8_initialize :: proc "stdcall" (self: ^DirectInput8_Impl, ver: DWORD) -> HRESULT {
+di8_initialize :: proc "stdcall" (self: ^DirectInput8_Impl, hinst: HINSTANCE, ver: DWORD) -> HRESULT {
     context = runtime.default_context()
     dbg_log_hex("IDirectInput8::Initialize ver=", ver)
     if ver != DIRECTINPUT_VERSION { return DIERR_OLDDIRECTINPUTVERSION }
     self.initialized = true
     self.version = ver
+    self.hinst = hinst
+    if self.sys_di8_a != nil {
+        _ = self.sys_di8_a.lpVtbl.Initialize(self.sys_di8_a, hinst, ver)
+    }
     return DI_OK
 }
 
@@ -1012,13 +1224,17 @@ di8_find_device_impl :: proc(cls: GUID, name: string, out: ^GUID) -> HRESULT {
     return DIERR_OBJECTNOTFOUND
 }
 
-@(private) di8a_initialize :: proc "stdcall" (this: ^IDirectInput8A, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_a(this), ver) }
-@(private) di8w_initialize :: proc "stdcall" (this: ^IDirectInput8W, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_w(this), ver) }
+@(private) di8a_initialize :: proc "stdcall" (this: ^IDirectInput8A, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_a(this), h, ver) }
+@(private) di8w_initialize :: proc "stdcall" (this: ^IDirectInput8W, h: HINSTANCE, ver: DWORD) -> HRESULT { return di8_initialize(di8_from_w(this), h, ver) }
 
 @(private)
 di8a_find_device :: proc "stdcall" (this: ^IDirectInput8A, cls: REFGUID, name: LPCSTR, out: ^GUID) -> HRESULT {
     context = runtime.default_context()
     if cls == nil || name == nil || out == nil { return E_POINTER }
+    if sys_a, _ := di8_ensure_sys(di8_from_a(this)); sys_a != nil {
+        hr := sys_a.lpVtbl.FindDevice(sys_a, cls, name, out)
+        if !DI_FAILED(hr) { return hr }
+    }
     return di8_find_device_impl(cls^, cstr_to_str_temp(name), out)
 }
 
@@ -1027,6 +1243,10 @@ di8w_find_device :: proc "stdcall" (this: ^IDirectInput8W, cls: REFGUID, name: L
     context = runtime.default_context()
     runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     if cls == nil || name == nil || out == nil { return E_POINTER }
+    if _, sys_w := di8_ensure_sys(di8_from_w(this)); sys_w != nil {
+        hr := sys_w.lpVtbl.FindDevice(sys_w, cls, name, out)
+        if !DI_FAILED(hr) { return hr }
+    }
     return di8_find_device_impl(cls^, wstr_to_utf8_temp(name), out)
 }
 
@@ -1039,6 +1259,10 @@ di8a_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8A, u: LPCS
     if lpaf.dwSize < size_of(DIACTIONFORMATA) { return DIERR_INVALIDPARAM }
     enum_cb := cast(DIENUMDEVICESBYSEMANTICSCALLBACKA)cb
     self := di8_from_a(this)
+    if sys_a, _ := di8_ensure_sys(self); sys_a != nil {
+        hr := sys_a.lpVtbl.EnumDevicesBySemantics(sys_a, u, af, cb, ref, f)
+        if !DI_FAILED(hr) { return hr }
+    }
     enum_flags := DIEDFL_ATTACHEDONLY
     if (f & DIEDBSFL_FORCEFEEDBACK) != 0 {
         enum_flags |= DIEDFL_FORCEFEEDBACK
@@ -1068,6 +1292,10 @@ di8w_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8W, u: LPCW
     if lpaf.dwSize < size_of(DIACTIONFORMATW) { return DIERR_INVALIDPARAM }
     enum_cb := cast(DIENUMDEVICESBYSEMANTICSCALLBACKW)cb
     self := di8_from_w(this)
+    if _, sys_w := di8_ensure_sys(self); sys_w != nil {
+        hr := sys_w.lpVtbl.EnumDevicesBySemantics(sys_w, u, af, cb, ref, f)
+        if !DI_FAILED(hr) { return hr }
+    }
     enum_flags := DIEDFL_ATTACHEDONLY
     if (f & DIEDBSFL_FORCEFEEDBACK) != 0 {
         enum_flags |= DIEDFL_FORCEFEEDBACK
@@ -1091,12 +1319,18 @@ di8w_enum_devices_by_semantics :: proc "stdcall" (this: ^IDirectInput8W, u: LPCW
 @(private)
 di8a_configure_devices :: proc "stdcall" (this: ^IDirectInput8A, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT {
     context = runtime.default_context()
+    if sys_a, _ := di8_ensure_sys(di8_from_a(this)); sys_a != nil {
+        return sys_a.lpVtbl.ConfigureDevices(sys_a, cb, p, f, ref)
+    }
     return am_configure_devices_a(cast(DICONFIGUREDEVICESCALLBACK)cb, cast(^DICONFIGUREDEVICESPARAMSA)p, f, ref)
 }
 
 @(private)
 di8w_configure_devices :: proc "stdcall" (this: ^IDirectInput8W, cb: LPVOID, p: LPVOID, f: DWORD, ref: LPVOID) -> HRESULT {
     context = runtime.default_context()
+    if _, sys_w := di8_ensure_sys(di8_from_w(this)); sys_w != nil {
+        return sys_w.lpVtbl.ConfigureDevices(sys_w, cb, p, f, ref)
+    }
     return am_configure_devices_w(cast(DICONFIGUREDEVICESCALLBACK)cb, cast(^DICONFIGUREDEVICESPARAMSW)p, f, ref)
 }
 

@@ -649,3 +649,119 @@ test_xinput_bus_info_caps_ex_and_headset_audio :: proc(t: ^testing.T) {
     testing.expect_value(t, out[6], u8(0xBC)) // strong/left
     testing.expect_value(t, xh_get_u32_le(out, 74), b.ds4_crc32(b.DS4_CRC_SEED_BT_OUTPUT, out[:74]))
 }
+
+@(private = "file")
+g_merge_test_pads: [2]b.Platform_Device_Desc
+
+@(private = "file")
+merge_test_enum :: proc(allocator := context.temp_allocator) -> []b.Platform_Device_Desc {
+    out := make([]b.Platform_Device_Desc, len(g_merge_test_pads), allocator)
+    copy(out, g_merge_test_pads[:])
+    return out
+}
+
+@(test)
+test_xinput_merges_real_xbox_and_sony_slots :: proc(t: ^testing.T) {
+    di.xinput_shutdown()
+    defer {
+        b.set_test_gamepad_enumerator(nil)
+        di.xinput_shutdown()
+    }
+
+    g_merge_test_pads = {
+        {
+            kind      = .Gamepad,
+            model     = .DualShock4,
+            transport = .USB,
+            vid       = b.SONY_VENDOR_ID,
+            pid       = b.DS4_PID_V2,
+            name      = "DualShock 4",
+            path      = "mock://ds4-usb-0",
+        },
+        {
+            kind      = .Gamepad,
+            model     = .DualSense,
+            transport = .Bluetooth,
+            vid       = b.SONY_VENDOR_ID,
+            pid       = b.DUALSENSE_PID,
+            name      = "DualSense",
+            path      = "mock://ds5-bt-1",
+        },
+    }
+    b.set_test_gamepad_enumerator(merge_test_enum)
+
+    // Simulate real System32 Xbox controllers occupying slots 0 and 2 (mask = 0b0101).
+    di.xinput_set_test_sys_slot_mask(0b0101)
+
+    // Trigger probe via slot 1.
+    st: di.XINPUT_STATE
+    testing.expect_value(t, di.XInputGetState(1, &st), di.ERROR_SUCCESS)
+    testing.expect_value(t, di.XInputGetState(3, &st), di.ERROR_SUCCESS)
+
+    // Slots 0 and 2 must NOT be claimed locally (they stay reserved for real System32 Xbox pads).
+    testing.expect_value(t, di.XInputGetState(0, &st), di.ERROR_DEVICE_NOT_CONNECTED)
+    testing.expect_value(t, di.XInputGetState(2, &st), di.ERROR_DEVICE_NOT_CONNECTED)
+
+    // Verify DS4 landed in slot 1 and DualSense landed in slot 3.
+    bus1: di.XINPUT_BUSINFO
+    bus3: di.XINPUT_BUSINFO
+    testing.expect_value(t, di.XInputGetBaseBusInformation(1, &bus1), di.ERROR_SUCCESS)
+    testing.expect_value(t, bus1.VendorId, b.SONY_VENDOR_ID)
+    testing.expect_value(t, bus1.ProductId, b.DS4_PID_V2)
+
+    testing.expect_value(t, di.XInputGetBaseBusInformation(3, &bus3), di.ERROR_SUCCESS)
+    testing.expect_value(t, bus3.VendorId, b.SONY_VENDOR_ID)
+    testing.expect_value(t, bus3.ProductId, b.DUALSENSE_PID)
+}
+
+@(test)
+test_dinput8_system_proxy_filters_and_dx3_sizes :: proc(t: ^testing.T) {
+    // 1. Sony DS4/DualSense guidProduct (PID<<16 | VID) must be filtered from System32
+    //    enumeration so they are not duplicated, while non-Sony devices pass straight through.
+    ds4_prod := di.GUID{Data1 = (u32(b.DS4_PID_V2) << 16) | u32(b.SONY_VENDOR_ID)}
+    ds5_prod := di.GUID{Data1 = (u32(b.DUALSENSE_PID) << 16) | u32(b.SONY_VENDOR_ID)}
+    xbox_prod := di.GUID{Data1 = (u32(0x028E) << 16) | u32(0x045E)}     // Microsoft Xbox 360
+    logitech_prod := di.GUID{Data1 = (u32(0xC24F) << 16) | u32(0x046D)} // Logitech G29 wheel
+
+    testing.expect(t, di.is_sony_ds_product_guid(ds4_prod))
+    testing.expect(t, di.is_sony_ds_product_guid(ds5_prod))
+    testing.expect(t, !di.is_sony_ds_product_guid(xbox_prod))
+    testing.expect(t, !di.is_sony_ds_product_guid(logitech_prod))
+
+    // 2. Native instance GUID routing: DS4/DS5 go to dxinput; Keyboard/Mouse/arbitrary GUIDs
+    //    route to System32 dinput8.dll when available on Windows.
+    testing.expect(t, di.is_native_sony_instance_guid(di.GUID_DualShock4))
+    testing.expect(t, di.is_native_sony_instance_guid(di.GUID_DualSense))
+    testing.expect(t, !di.is_native_sony_instance_guid(di.GUID_SysKeyboard))
+    testing.expect(t, !di.is_native_sony_instance_guid(di.GUID_SysMouse))
+    testing.expect(t, !di.is_native_sony_instance_guid(logitech_prod))
+
+    // 3. Legacy DirectX 3 dwSize structs (DIDEVCAPS_DX3=24, DIDEVICEINSTANCE_DX3A=560,
+    //    DIDEVICEOBJECTINSTANCE_DX3A=292) must be accepted cleanly without overflow.
+    raw_di: di.LPVOID
+    iid := di.IID_IDirectInput8A
+    testing.expect_value(t, di.DirectInput8Create(nil, di.DIRECTINPUT_VERSION, &iid, &raw_di, nil), di.DI_OK)
+    di8 := cast(^di.IDirectInput8A)raw_di
+    defer _ = di8.lpVtbl.Release(di8)
+
+    dev: ^di.IDirectInputDevice8A
+    g := di.GUID_DualShock4
+    testing.expect_value(t, di8.lpVtbl.CreateDevice(di8, &g, &dev, nil), di.DI_OK)
+    defer _ = dev.lpVtbl.Release(dev)
+
+    caps_dx3: di.DIDEVCAPS
+    caps_dx3.dwSize = di.DIDEVCAPS_DX3_SIZE
+    testing.expect_value(t, dev.lpVtbl.GetCapabilities(dev, &caps_dx3), di.DI_OK)
+    testing.expect_value(t, caps_dx3.dwSize, di.DIDEVCAPS_DX3_SIZE)
+
+    inst_dx3: di.DIDEVICEINSTANCEA
+    inst_dx3.dwSize = di.DIDEVICEINSTANCE_DX3A_SIZE
+    testing.expect_value(t, dev.lpVtbl.GetDeviceInfo(dev, &inst_dx3), di.DI_OK)
+    testing.expect_value(t, inst_dx3.dwSize, di.DIDEVICEINSTANCE_DX3A_SIZE)
+
+    obj_dx3: di.DIDEVICEOBJECTINSTANCEA
+    obj_dx3.dwSize = di.DIDEVICEOBJECTINSTANCE_DX3A_SIZE
+    testing.expect_value(t, dev.lpVtbl.GetObjectInfo(dev, &obj_dx3, 0, di.DIPH_BYOFFSET), di.DI_OK)
+    testing.expect_value(t, obj_dx3.dwSize, di.DIDEVICEOBJECTINSTANCE_DX3A_SIZE)
+}
+

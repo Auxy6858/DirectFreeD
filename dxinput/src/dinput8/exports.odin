@@ -103,17 +103,17 @@ DirectInput8Create :: proc "stdcall" (
         return DIERR_OLDDIRECTINPUTVERSION
     }
     if riidltf^ == IID_IUnknown {
-        ppvOut^ = &new_direct_input_8(dwVersion).iface_a
+        ppvOut^ = &new_direct_input_8(dwVersion, hinst).iface_a
         b.platform_debug_log("DirectInput8Create -> DI_OK (IUnknown)")
         return DI_OK
     }
     if riidltf^ == IID_IDirectInput8A {
-        ppvOut^ = &new_direct_input_8(dwVersion).iface_a
+        ppvOut^ = &new_direct_input_8(dwVersion, hinst).iface_a
         b.platform_debug_log("DirectInput8Create -> DI_OK (A)")
         return DI_OK
     }
     if riidltf^ == IID_IDirectInput8W {
-        ppvOut^ = &new_direct_input_8(dwVersion).iface_w
+        ppvOut^ = &new_direct_input_8(dwVersion, hinst).iface_w
         b.platform_debug_log("DirectInput8Create -> DI_OK (W)")
         return DI_OK
     }
